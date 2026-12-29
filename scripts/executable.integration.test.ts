@@ -36,9 +36,7 @@ test("one executable runs CLI, compiler and MCP without Bun or a source checkout
     expect(existsSync(join(packaged,"deployments"))).toBe(false);
     expect(existsSync(join(packaged,"dist/runner-status"))).toBe(false);
     const native = join(packaged,"native");
-    expect(await Bun.file(join(native,"workerd")).exists()).toBe(true);
-    expect(await Bun.file(join(native,"celld")).exists()).toBe(true);
-    expect(await Bun.file(join(native,"esbuild")).exists()).toBe(true);
+    expect(await readdir(native)).toEqual(["workerd"]);
     // Exercise the embedded runtime with no interactive tools on PATH.
     const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
     const port = listener.port;
@@ -68,8 +66,7 @@ test("one executable runs CLI, compiler and MCP without Bun or a source checkout
       expect(await host.exited, await stderr).toBe(0);
     }
     expect(JSON.parse(await stdout)).toMatchObject({ ok: true, port });
-    // Native executables were embedded; no managed runtime download was needed.
+    // The embedded runtime runs without downloading another binary.
     expect(existsSync(join(directory,"data/runtimes/workerd"))).toBe(false);
-    expect(existsSync(join(directory,"data/runtimes/celld"))).toBe(false);
   } finally {await client?.close();await rm(directory,{recursive:true,force:true});}
 },180000);

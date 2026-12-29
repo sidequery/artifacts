@@ -1,8 +1,13 @@
 # Local native Worker operator
 
-The local operator runs each trusted app in its own persistent workerd process. The controller keeps the existing `celld-local` provider ID and `NATIVE_CELLD_*` settings so that saved apps keep their identities and routes. The Artifacts controller owns app authorization, immutable app UUIDs, revisions, resource identities, and compilation. This operator owns local processes and their storage. It is a separate service from the gallery Worker.
+The `workerd-local` operator runs each trusted app in its own persistent
+workerd process. The Artifacts controller manages authorization, immutable
+app UUIDs, revisions, resource identities and compilation. The operator runs
+as a separate service and owns the app processes and storage.
 
-Use this provider for trusted code only. Separate app directories and processes give apps independent resource identities. Neither workerd nor celld offers hardened isolation from hostile code. An app's provider remains fixed.
+Use this provider for trusted code only. Separate directories and processes
+give apps independent resource identities. Run untrusted code in an isolated
+environment. An app's provider remains fixed after migration.
 
 ## Run
 
@@ -14,7 +19,7 @@ export NATIVE_WORKER_OPERATOR_TOKEN='replace-with-a-random-service-token'
 bun run scripts/native-worker/operator.ts
 ```
 
-The default listener is `127.0.0.1:4792`. Configure the Artifacts controller with this operator's base URL and the same token. An operator URL must be reachable from the controller; a Cloudflare-hosted controller cannot reach a private machine's loopback address directly. Use a TLS-protected private route when the controller runs elsewhere. Never put this token in an app manifest, browser, shared app link, or authored Worker environment.
+The default listener is `127.0.0.1:4792`. Set the controller's `NATIVE_WORKERD_OPERATOR_URL` to the operator's base URL, `NATIVE_WORKERD_OPERATOR_TOKEN` to the same token, and `NATIVE_WORKERD_TRUSTED_APPS=true`. An operator URL must be reachable from the controller; a Cloudflare-hosted controller cannot reach a private machine's loopback address directly. Use a TLS-protected private route when the controller runs elsewhere. Never put this token in an app manifest, browser, shared app link, or authored Worker environment.
 
 | Variable | Purpose |
 | --- | --- |
@@ -22,12 +27,9 @@ The default listener is `127.0.0.1:4792`. Configure the Artifacts controller wit
 | `NATIVE_WORKER_OPERATOR_ROOT` | Persistent data directory. Defaults to `native-workers` under the existing Artifacts data root. |
 | `NATIVE_WORKER_OPERATOR_HOST` | Listener address; defaults to `127.0.0.1`. Bind a private interface only behind the intended network and TLS boundary. |
 | `NATIVE_WORKER_OPERATOR_PORT` | Listener port; defaults to `4792`. |
-| `NATIVE_LOCAL_RUNTIME` | Optional `workerd` or `celld`. Fresh roots default to workerd. Existing roots retain their engine. A conflicting setting stops startup. |
 | `WORKERD_BIN` | Optional operator-managed workerd 1.20261225.1 executable. Without an override the operator verifies the pinned download. |
-| `CELLD_BIN` | Optional legacy celld 0.6.1 executable. Without an override the operator verifies the pinned download. |
-| `CELLD_ESBUILD` | Optional esbuild executable for the legacy runtime. Defaults to the installed esbuild package resolved from the operator, including hoisted installations; a private Bun launcher avoids requiring Node on the child process PATH. |
 
-Run one operator per data root under launchd or an equivalent service manager with automatic restart. Keep the data root on persistent local storage, owned by the operator account. Back up the entire root consistently while the operator is stopped. Preserve the entire operator root. Do not copy an active store between processes.
+Run one operator per data root under launchd or an equivalent service manager with automatic restart. Keep the data root on persistent local storage, owned by the operator account. Back up the entire root consistently while the operator is stopped. Do not copy an active store between processes.
 
 An exclusive SQLite transaction on `operator-lock.sqlite` holds data-root ownership for the operator process lifetime. The operating system releases it even after a crash during startup; no separately published owner file is needed. Keep this lock file in place, including after shutdown, so all contenders use the same file. Empty `operator.lock` directories left by the earlier implementation do not block recovery. Stop an older operator before upgrading its lock implementation.
 
@@ -35,7 +37,7 @@ An exclusive SQLite transaction on `operator-lock.sqlite` holds data-root owners
 
 ## Move an existing celld operator
 
-The gallery host and this operator have separate storage. Migrate each one separately. An operator upgrade alone continues serving existing celld roots on celld. Selecting `workerd` against a celld root will fail before launching any app.
+The gallery host and operator have separate storage. Complete the [host migration](workerd-migration.md) and the operator migration before starting either service. The operator refuses to start an unmigrated root. Keep the previous release, service configuration and original data for rollback.
 
 1. Stop new deployments and queue producers. Drain pending messages on celld, finish any pending `app_reconcile` operations and stop the operator gracefully. Keep the controller from sending traffic or deployment requests during the cutover.
 2. Back up the stopped root and select a new, nonexistent destination outside that root. Its parent must already exist. Allow space for the imported data, scratch databases for the largest app and a copy of the pinned runtime if needed.
@@ -46,8 +48,8 @@ export NATIVE_WORKER_OPERATOR_ROOT=/data/operators/legacy
 bun run scripts/native-worker/operator.ts --migrate /data/operators/workerd
 ```
 
-4. On success, configure the service manager with `NATIVE_WORKER_OPERATOR_ROOT=/data/operators/workerd` and remove any forced `NATIVE_LOCAL_RUNTIME=celld`. Preserve the port, operator URL and bearer token. Start the operator once, confirm the expected app UUIDs and data through the controller, then restore traffic.
-5. Keep the legacy root offline. To roll back, stop the new operator and switch the service manager back to the original root. Any writes, queue deliveries and scheduled actions since cutover must be reconciled before resuming the old instance.
+4. On success, configure the service manager with `NATIVE_WORKER_OPERATOR_ROOT=/data/operators/workerd`. Update the controller settings to the `NATIVE_WORKERD_*` names above. Migration converts the saved provider identity to `workerd-local`. Preserve the port, operator URL and bearer token. Start the operator once, confirm the expected app UUIDs and data through the controller, then restore traffic.
+5. Keep the legacy root offline. To roll back, stop the new operator and restore the previous operator release with the original root and configuration. Any writes, queue deliveries and scheduled actions since cutover must be reconciled before resuming the old instance.
 
 The migration publishes all apps together after successful conversion and readback. It preserves app revisions, active secrets, resource identities including dormant bindings, named Durable Objects, D1, KV and R2. The command refuses incomplete deployments, undrained queues, unrecognized resources, unnamed Durable Objects and unreadable data. For a custom named facet, pass its original name as `--facet=NAME` after the destination, repeating the option as needed. If a KV key is too close to its expiration to import, retry after it expires. A failed conversion leaves the original root available and does not activate the new root.
 
@@ -76,10 +78,10 @@ Each app has a private directory under `apps/<uuid>/`:
 - `deployment.json` records the last active deployment, any desired deployment, and retained resource identities. It contains no supplied secret values.
 - `revisions/` contains immutable source/manifest/code revisions without supplied secret values.
 - `secrets/` contains only the active and pending app secret sets in private files. Obsolete sets are removed after successful reconciliation.
-- `project/` contains generated modules and the private configuration with app secrets. Persistent state lives under `project/.workerd` or, for legacy roots, `project/.celld/dev`. Protect the entire data root as secret-bearing storage.
+- `project/` contains generated modules and the private configuration with app secrets. Persistent state lives under `project/.workerd`. Protect the entire data root as secret-bearing storage.
 - `launch.json` and `runtime.pid` identify the runtime owned by this operator.
 
-The operator writes and syncs the desired deployment before replacing code, configuration, or a runtime. Candidate files are staged first, the old runtime is stopped, and the candidate starts against the same store. The workerd adapter answers a private readiness probe without calling the authored fetch handler. Legacy celld uses its own readiness route.
+The operator writes and syncs the desired deployment before replacing code, configuration, or a runtime. Candidate files are staged first, the old runtime is stopped, and the candidate starts against the same store. The workerd adapter answers a private readiness probe without calling the authored fetch handler.
 
 If startup fails, the operator reinstalls the previous active code and configuration and restarts it. The failed desired deployment remains recorded for reconciliation. Restarting the operator retries pending desired deployments, then restores the last active code if the pending candidate still fails. A repaired deployment can also be submitted explicitly through the controller. A broken app does not prevent the operator's repair API or other apps from starting.
 
@@ -89,7 +91,7 @@ This is a code/configuration rollback, not a data rollback. App writes, queue de
 
 ## Supported surface and limits
 
-Native Durable Object HTTP/RPC and SQLite storage, KV, R2, D1, queue producers/consumers, and cron configuration use the selected runtime's native bindings. workerd requires `--experimental` for these additional services. The operator supplies this flag and uses the precompiled JavaScript without rebundling. The generated physical Durable Object alias depends on the retained resource ID, preserving data when the authored export or binding changes. Removed resources remain reserved for restoration.
+Native Durable Object HTTP/RPC and SQLite storage, KV, R2, D1, queue producers/consumers, and cron configuration use workerd's native bindings. workerd requires `--experimental` for these additional services. The operator supplies this flag and uses the precompiled JavaScript without rebundling. The generated physical Durable Object alias depends on the retained resource ID, preserving data when the authored export or binding changes. Removed resources remain reserved for restoration.
 
 There is no operator-managed D1 SQL migration runner in this delivery. App-managed schema changes must be compatible with the current persisted data and any code restoration.
 
@@ -102,9 +104,7 @@ Bucket-backed fleet deployments use the [fleet operator](native-worker-fleet.md)
 ```sh
 bunx tsc -p scripts/native-worker/tsconfig.json --noEmit
 bun test scripts/native-worker/operator.test.ts
-NATIVE_WORKER_WORKERD=1 bun test scripts/native-worker/operator.test.ts --timeout 180000
-NATIVE_WORKER_CELLD=1 bun test scripts/native-worker/operator.test.ts --timeout 180000
-NATIVE_WORKER_WORKERD=1 NATIVE_WORKER_CELLD=1 bun test scripts/native-worker/operator.test.ts --test-name-pattern 'migrates a stopped celld operator' --timeout 180000
+NATIVE_WORKER_INTEGRATION=1 bun test scripts/native-worker/operator.test.ts --timeout 180000
 ```
 
-Set `WORKERD_BIN` and `CELLD_BIN` to use previously verified executables when running integration tests. Integration coverage exercises native storage and queue delivery, authentication and credential stripping, class rename retention, updates, failed startup restoration, operator restart, startup-crash lock release and live-owner exclusion, and abrupt operator-process crash recovery.
+Set `WORKERD_BIN` to use a previously verified executable. Integration coverage exercises native storage and queue delivery, authentication and credential stripping, class rename retention, updates, failed startup restoration, operator restart, startup-crash lock release and live-owner exclusion, and abrupt operator-process crash recovery.

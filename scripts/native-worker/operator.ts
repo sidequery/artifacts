@@ -1,9 +1,8 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, lstat, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
-import { artifactDataRoot, CELLD_VERSION, ensureCelldRuntime } from "../../src/local/celld-runtime";
+import { artifactDataRoot } from "../../src/local/data-root";
 import { ensureWorkerdRuntime, WORKERD_VERSION } from "../../src/local/workerd-runtime";
 import { parseManifest, type ResourceLedger } from "../../cloudflare/native-worker/manifest";
 import { classAlias, resourceName, workerName, type NativeDeployment, type ProviderResult } from "../../cloudflare/native-worker/types";
@@ -45,14 +44,10 @@ type SavedDeployment = Omit<NativeDeployment, "secrets"> & { secretFile: string 
 export type Journal = { active?: SavedDeployment; desired?: SavedDeployment; resources: ResourceLedger };
 type RuntimeRecord = { pid: number; command: string[]; port: number };
 type Runtime = { child: ReturnType<typeof Bun.spawn>; record: RuntimeRecord; stopping: boolean; ready: boolean };
-type Engine = "celld" | "workerd";
 type Options = {
   root: string;
   token: string;
-  runtime?: Engine;
   binary?: string;
-  binaries?: Partial<Record<Engine, string>>;
-  esbuild?: string;
   startupTimeoutMs?: number;
 };
 
@@ -106,12 +101,12 @@ export function validateDeployment(value: unknown): NativeDeployment {
 }
 
 /** Only app bindings enter the runtime. Controller credentials stay in the operator. */
-export function celldConfig(deployment: Omit<NativeDeployment, "secrets">) {
+export function workerdConfig(deployment: Omit<NativeDeployment, "secrets">) {
   const { manifest } = deployment.revision;
   const ledger = deployment.resources;
   const bindings = Object.entries(manifest.bindings);
   return {
-    name: workerName(deployment.app), main: "worker.js",
+    name: workerName(deployment.app), main: "worker.js", no_bundle: true,
     compatibility_date: manifest.compatibility_date, compatibility_flags: manifest.compatibility_flags,
     vars: manifest.vars,
     durable_objects: { bindings: bindings.filter(([, b]) => b.type === "durable-object").map(([name, b]) => ({ name, class_name: classAlias(ledger[b.resource]!.id) })) },
@@ -125,12 +120,6 @@ export function celldConfig(deployment: Omit<NativeDeployment, "secrets">) {
     },
     triggers: { crons: manifest.triggers.crons },
   };
-}
-
-export function workerdConfig(deployment: Omit<NativeDeployment, "secrets">) {
-  // Both entry modules are already JavaScript. Scanning a dedicated module
-  // directory keeps state, journal files and unrelated scripts out of imports.
-  return { ...celldConfig(deployment), no_bundle: true };
 }
 
 async function atomicWrite(path: string, value: string) {
@@ -151,44 +140,24 @@ async function readJson<T>(path: string): Promise<T | undefined> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
-export function parseRuntime(runtime?: string): Engine | undefined {
-  if (runtime === undefined || runtime === "workerd" || runtime === "celld") return runtime;
-  throw new Error("NATIVE_LOCAL_RUNTIME must be workerd or celld");
-}
-
-/** Do this once, under the root lock, before initializing or rewriting any app. */
-export async function localRuntime(root: string, requested?: Engine): Promise<Engine> {
-  const engines = new Set<Engine>();
-  const recorded = await readJson<{runtime: Engine}>(join(root, "runtime.json"));
-  if (recorded) {
-    const runtime = parseRuntime(recorded.runtime);
-    if (!runtime) throw new Error("Invalid native operator runtime record");
-    engines.add(runtime);
-  }
+/** Refuse a partial or old installation before downloading a runtime or starting any app. */
+export async function checkOperatorRoot(root: string) {
+  const migration = "This operator root contains celld data. Stop the old operator and run operator.ts --migrate <new-root>.";
+  const recorded = await readJson<{ runtime: string }>(join(root, "runtime.json"));
+  if (recorded?.runtime === "celld") throw new Error(migration);
+  if (recorded !== undefined && recorded?.runtime !== "workerd") throw new Error("Invalid native operator runtime record");
   for (const app of await readdir(join(root, "apps"))) {
     if (!UUID.test(app)) continue;
     const dir = join(root, "apps", app);
     let project: string[];
     try { project = await readdir(join(dir, "project")); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; project = []; }
-    if (project.includes(".celld")) engines.add("celld");
-    if (project.includes(".workerd")) engines.add("workerd");
-    if ((await readJson<Journal>(join(dir, "deployment.json")))?.active) {
-      const missing = () => new Error(`Missing native app state for ${app}. Restore the operator root before starting.`);
-      if (project.includes(".celld")) {
-        const store = await lstat(join(dir, "project", ".celld", "dev", "objects.sqlite3")).catch(() => undefined);
-        if (!store?.isFile() || !store.size) throw missing();
-      } else if (project.includes(".workerd")) {
-        if (!(await readdir(join(dir, "project", ".workerd"))).length) throw missing();
-      } else throw missing();
+    if (project.includes(".celld")) throw new Error(migration);
+    const journal = await readJson<Journal>(join(dir, "deployment.json"));
+    if (journal?.active && (!project.includes(".workerd") || !(await readdir(join(dir, "project", ".workerd"))).length)) {
+      throw new Error(`Missing native app state for ${app}. Restore the operator root before starting.`);
     }
   }
-  if (engines.size > 1) throw new Error("Mixed celld and workerd state. Restore a consistent operator root.");
-  const [existing] = engines;
-  if (existing && requested && requested !== existing) {
-    throw new Error(`This operator root belongs to ${existing}. Use --migrate with a new root or restore a matching backup.`);
-  }
-  return existing ?? requested ?? "workerd";
 }
 
 function alive(pid: number) {
@@ -207,9 +176,7 @@ async function processCommand(pid: number): Promise<string> {
 export class LocalWorkerOperator {
   private readonly root: string;
   private readonly tokenHash: Buffer;
-  private engine: Engine = "workerd";
   private binary = "";
-  private esbuild = "";
   private closed = false;
   private rootLock?: Database;
   private runtimes = new Map<string, Runtime>();
@@ -257,37 +224,18 @@ export class LocalWorkerOperator {
     try {
       await chmod(lockPath, 0o600);
       await mkdir(join(this.root, "apps"), { recursive: true, mode: 0o700 });
-      this.engine = await localRuntime(this.root, this.options.runtime);
-      const legacy = this.engine === "celld";
-      const resolveRuntime = legacy ? ensureCelldRuntime : ensureWorkerdRuntime;
-      const binary = this.options.binary ?? this.options.binaries?.[this.engine];
-      this.binary = resolve(binary ?? await resolveRuntime({ dataRoot: join(this.root, "runtime") }));
-      if (legacy && this.options.esbuild) this.esbuild = resolve(this.options.esbuild);
-      else if (legacy) {
-        // The installed package launcher may use a Node shebang. Invoke it with
-        // our existing Bun runtime so a hoisted install needs neither host PATH
-        // inheritance nor a separately installed Node executable.
-        const launcher = fileURLToPath(import.meta.resolve("esbuild/bin/esbuild"));
-        const file = await open(launcher, "r");
-        const prefix = Buffer.alloc(64);
-        try { await file.read(prefix, 0, prefix.length, 0); } finally { await file.close(); }
-        if (prefix.toString().startsWith("#!/usr/bin/env node")) {
-          const command = [process.execPath, launcher].map(path => `'${path.replaceAll("'", "'\\''")}'`).join(" ");
-          this.esbuild = join(this.root, "runtime", "esbuild");
-          await atomicWrite(this.esbuild, `#!/bin/sh\nexec ${command} "$@"\n`);
-          await chmod(this.esbuild, 0o700);
-        } else this.esbuild = launcher; // esbuild's postinstall can replace the launcher with its native binary.
-      }
-      if (binary) {
+      await checkOperatorRoot(this.root);
+      this.binary = resolve(this.options.binary ?? await ensureWorkerdRuntime({ dataRoot: join(this.root, "runtime") }));
+      if (this.options.binary) {
         const version = Bun.spawn([this.binary, "--version"], { stdout: "pipe", stderr: "ignore", env: { PATH: "/usr/bin:/bin" } });
         const output = (await new Response(version.stdout).text()).trim();
         // workerd reports its compatibility date, not the npm patch revision.
         const date = WORKERD_VERSION.split(".")[1]!;
-        const expected = legacy ? `celld ${CELLD_VERSION}` : `workerd ${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6)}`;
+        const expected = `workerd ${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6)}`;
         if (await version.exited !== 0 || !output.split(/\r?\n/).includes(expected)) throw new Error(`Operator requires ${expected}`);
       }
       if (!await Bun.file(join(this.root, "runtime.json")).exists()) {
-        await atomicWrite(join(this.root, "runtime.json"), JSON.stringify({ runtime: this.engine }));
+        await atomicWrite(join(this.root, "runtime.json"), JSON.stringify({ runtime: "workerd" }));
       }
       for (const app of await readdir(join(this.root, "apps"))) {
         if (!UUID.test(app)) continue;
@@ -415,11 +363,8 @@ export class LocalWorkerOperator {
     if (saved.app !== app || !UUID.test(saved.secretFile.replace(/\.json$/, ""))) throw new Error("Invalid deployment journal");
     const secrets = await readJson<Record<string, string>>(join(this.directory(app), "secrets", saved.secretFile));
     const deployment = validateDeployment({ ...saved, secrets });
-    // celld reads .dev.vars with dotenv semantics. Use a private config containing
-    // the app's variables to preserve arbitrary secret strings without interpolation.
-    const config = this.engine === "workerd"
-      ? { ...workerdConfig(deployment), main: "modules/worker.js" }
-      : celldConfig(deployment);
+    // Only scan the two precompiled modules. Keep private state outside the module graph.
+    const config = { ...workerdConfig(deployment), main: "modules/worker.js" };
     config.vars = { ...deployment.revision.manifest.vars, ...deployment.secrets };
     const staging = join(this.directory(app), "staged");
     await atomicWrite(join(staging, "app.js"), deployment.revision.code);
@@ -431,7 +376,7 @@ export class LocalWorkerOperator {
   private async install(app: string, saved: SavedDeployment, staged?: string) {
     const staging = staged ?? await this.stage(app, saved);
     const project = join(this.directory(app), "project");
-    const modules = this.engine === "workerd" ? join(project, "modules") : project;
+    const modules = join(project, "modules");
     await mkdir(modules, { recursive: true, mode: 0o700 });
     await rename(join(staging, "app.js"), join(modules, "app.js"));
     await rename(join(staging, "worker.js"), join(modules, "worker.js"));
@@ -474,17 +419,13 @@ export class LocalWorkerOperator {
     listener.stop(true);
     const directory = this.directory(app);
     const project = join(directory, "project");
-    const legacy = this.engine === "celld";
-    const command = legacy
-      ? [this.binary, "dev", project, "--host", "127.0.0.1", "--port", String(port), "--no-watch"]
-      : [this.binary, "serve", "--experimental", "--data-dir", join(project, ".workerd"), "-s", `http=127.0.0.1:${port}`, join(project, "wrangler.jsonc")];
+    const command = [this.binary, "serve", "--experimental", "--data-dir", join(project, ".workerd"), "-s", `http=127.0.0.1:${port}`, join(project, "wrangler.jsonc")];
     // The child publishes its own PID before exec so a controller crash during
-    // readiness does not strand an unrecorded celld supervisor.
+    // readiness does not strand an unrecorded workerd process.
     await atomicWrite(join(directory, "launch.json"), JSON.stringify({ command, port }));
     const child = Bun.spawn(["/bin/sh", "-c", 'umask 077; printf "%s" "$$" > "$1"; shift; exec "$@"', "native-worker", join(directory, "runtime.pid"), ...command], {
       cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe",
-      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: directory, TMPDIR: directory, NO_COLOR: "1",
-        ...(legacy ? { CELLD_ESBUILD: this.esbuild } : {}) },
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: directory, TMPDIR: directory, NO_COLOR: "1" },
     });
     const runtime: Runtime = { child, record: { pid: child.pid, command, port }, stopping: false, ready: false };
     this.runtimes.set(app, runtime);
@@ -500,14 +441,13 @@ export class LocalWorkerOperator {
     const deadline = Date.now() + (this.options.startupTimeoutMs ?? 45_000);
     while (Date.now() < deadline && child.exitCode === null) {
       try {
-        const path = legacy ? "/.well-known/celld/health" : readyPath;
-        const response = await fetch(`http://127.0.0.1:${port}${path}`, { signal: AbortSignal.timeout(1000), redirect: "manual" });
+        const response = await fetch(`http://127.0.0.1:${port}${readyPath}`, { signal: AbortSignal.timeout(1000), redirect: "manual" });
         if (response.ok && (await response.json() as { ok?: boolean }).ok === true) { runtime.ready = true; return; }
       } catch {}
       await Bun.sleep(100);
     }
     await this.stop(app);
-    throw new Error(`${this.engine} runtime did not become ready`);
+    throw new Error(`workerd runtime did not become ready`);
   }
 
   private async stop(app: string) {
@@ -521,7 +461,7 @@ export class LocalWorkerOperator {
         runtime.child.exited.then(() => true),
         new Promise<boolean>(resolve => { timeout = setTimeout(() => resolve(false), 40_000); }),
       ]).finally(() => clearTimeout(timeout));
-      if (!stopped) throw new Error(`${this.engine} did not stop; refusing another writer on retained state`);
+      if (!stopped) throw new Error(`workerd did not stop; refusing another writer on retained state`);
     }
     this.runtimes.delete(app);
     await rm(join(this.directory(app), "runtime.pid"), { force: true });
@@ -543,12 +483,10 @@ export class LocalWorkerOperator {
       while (alive(pid) && Date.now() < deadline) await Bun.sleep(100);
       if (alive(pid)) throw new Error("Previous runtime has not stopped");
     }
-    // A forcibly killed dev supervisor can leave its node alive on some hosts.
-    // Do not start a second writer merely because the supervisor PID is gone.
+    // Do not start a second writer if the previous listener is still active.
     let oldListener = false;
     try {
-      const path = launch.command[1] === "dev" ? "/.well-known/celld/health" : readyPath;
-      const response = await fetch(`http://127.0.0.1:${launch.port}${path}`, { signal: AbortSignal.timeout(1000), redirect: "manual" });
+      const response = await fetch(`http://127.0.0.1:${launch.port}${readyPath}`, { signal: AbortSignal.timeout(1000), redirect: "manual" });
       oldListener = true;
       await response.body?.cancel();
     } catch {}
@@ -576,11 +514,6 @@ export class LocalWorkerOperator {
   }
 }
 
-/** Compatibility entry point for callers that supply the pinned celld binary. */
-export class CelldOperator extends LocalWorkerOperator {
-  constructor(options: Omit<Options, "runtime">) { super({ ...options, runtime: "celld" }); }
-}
-
 if (import.meta.main && process.argv[2] === "--migrate") {
   const usage = "Usage: operator.ts --migrate <new-operator-root> [--names FILE] [--facet=NAME ...]";
   if (!process.argv[3] || process.argv[3].startsWith("-")) throw new Error(usage);
@@ -601,10 +534,9 @@ if (import.meta.main && process.argv[2] === "--migrate") {
   if (process.argv[2] !== undefined) throw new Error("Unexpected operator argument");
   const token = process.env.NATIVE_WORKER_OPERATOR_TOKEN;
   if (!token) throw new Error("NATIVE_WORKER_OPERATOR_TOKEN is required");
-  const runtime = parseRuntime(process.env.NATIVE_LOCAL_RUNTIME);
   const operator = new LocalWorkerOperator({
     root: process.env.NATIVE_WORKER_OPERATOR_ROOT ?? join(artifactDataRoot(), "native-workers"), token,
-    runtime, binaries: { celld: process.env.CELLD_BIN, workerd: process.env.WORKERD_BIN }, esbuild: process.env.CELLD_ESBUILD,
+    binary: process.env.WORKERD_BIN,
   });
   await operator.start();
   const server = operator.serve({ hostname: process.env.NATIVE_WORKER_OPERATOR_HOST ?? "127.0.0.1", port: Number(process.env.NATIVE_WORKER_OPERATOR_PORT ?? 4792) });

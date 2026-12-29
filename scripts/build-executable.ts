@@ -1,15 +1,13 @@
 import { createHash } from "node:crypto";
 import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { artifactDataRoot, celldArtifact, ensureCelldRuntime } from "../src/local/celld-runtime";
+import { artifactDataRoot } from "../src/local/data-root";
 import { ensureWorkerdRuntime, workerdArtifact } from "../src/local/workerd-runtime";
 
 const root = resolve(import.meta.dir, "..");
 const platform = `${process.platform}-${process.arch}`;
 workerdArtifact();
-celldArtifact(); // Offline migration and rollback also require the legacy runtime.
 const output = join(root, "dist/binaries", `artifacts-${platform}`);
 const temporary = await mkdtemp(join(tmpdir(), "canvas-executable-build-"));
 async function run(command: string[], cwd = root) {
@@ -41,10 +39,6 @@ try {
   await mkdir(native);
   const dataRoot = artifactDataRoot();
   await cp(await ensureWorkerdRuntime({ dataRoot }), join(native, "workerd"));
-  await cp(await ensureCelldRuntime({ dataRoot }), join(native, "celld"));
-  const require = createRequire(join(root,"package.json"));
-  const fromEsbuild = createRequire(require.resolve("esbuild/package.json"));
-  await cp(fromEsbuild.resolve(`@esbuild/${platform}/bin/esbuild`),join(native,"esbuild"));
   const payload = join(temporary,"payload.tar.gz");
   await run(["tar","-czf",payload,"-C",payloadRoot,"package"]);
   const hash = createHash("sha256").update(await readFile(payload)).digest("hex");

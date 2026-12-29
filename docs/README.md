@@ -33,8 +33,8 @@ installation.
 ## Run Artifacts for a team
 
 Choose [Cloudflare](cloudflare.md) or [your own servers with workerd](workerd-deployment.md).
-For an existing bucket-backed installation, see [celld operations](celld-deployment.md)
-and [fleet migration](workerd-fleet-migration.md).
+For an existing bucket-backed celld installation, follow the
+[fleet migration guide](workerd-fleet-migration.md) before starting workerd.
 Connect the sign-in service your team already uses, such as Google, Microsoft
 Entra ID, or Okta. Artifacts' built-in authentication library, Better Auth,
 supports a broad range of OAuth/OIDC providers. Cloudflare Access is an alternative

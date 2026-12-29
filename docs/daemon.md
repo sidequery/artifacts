@@ -22,9 +22,9 @@ For a background service, install the package globally with
 | `artifacts host stop` | Stop the service, keeping saved data |
 | `artifacts host install` | Start now and enable startup at login |
 | `artifacts host uninstall` | Stop and remove the service, keeping saved data |
-| `artifacts host migrate --check` | Check a stopped celld installation before migration |
+| `artifacts host migrate --check` | Rehearse the full migration without activating the result |
 | `artifacts host migrate` | Import celld storage into workerd while the host is stopped |
-| `artifacts host rollback` | Return a stopped host to its pre-migration celld data |
+| `artifacts host rollback` | Set aside workerd data before restoring the previous release |
 
 Background services use launchd on macOS or a systemd user session on Linux.
 On Linux, running before login requires user lingering or a system-level service.
@@ -33,14 +33,15 @@ See [workerd deployment](workerd-deployment.md) for running a network deployment
 
 ## Local persistent runtime
 
-New installations run the packaged Worker with workerd v1.20261225.1.
+The host runs the packaged Worker with workerd v1.20261225.1.
 The file-based CLI, stdio MCP server, and local preview gallery operate
 independently and do not download a Worker runtime.
 
-An existing celld store keeps using celld 0.6.1 until you choose to migrate.
-Stop the service, back up its project, and follow the
-[offline migration guide](workerd-migration.md). Rollback returns to the data
-that celld held at cutover. Later workerd writes stay in the workerd store.
+The host refuses startup when it finds unmigrated celld storage. Stop the
+previous release, back up the project and follow the
+[offline migration guide](workerd-migration.md). To roll back you need the
+previous release, its original store and configuration. Later workerd writes
+remain separate.
 
 ## Foreground server
 
@@ -57,10 +58,10 @@ Ctrl-C to request a graceful stop. SIGTERM uses the same shutdown path.
 For a custom Worker configuration or a cluster, follow the
 [foreground deployment instructions](workerd-deployment.md).
 
-On first use, the Bun package downloads the selected runtime, verifies the
+On first use, the Bun package downloads workerd, verifies the
 archive and executable SHA-256 values, and stores the binary in the Artifacts
 data directory with user-only permissions. Standalone executables already
-include the runtimes. Supported platforms are Apple Silicon macOS and glibc
+include workerd. Supported platforms are Apple Silicon macOS and glibc
 Linux on arm64 or x64.
 
 ## Background service
@@ -75,7 +76,7 @@ artifacts host stop
 ```
 
 `start` uses launchd on macOS and `systemd --user` on Linux. It first verifies
-the packaged server assets and selected runtime executable, then registers the
+the packaged server assets and workerd executable, then registers the
 service and waits for owned-process readiness. A manual start does not newly enable
 login startup; an existing login setting is retained. `stop` unloads or stops the current job and waits
 for graceful shutdown. It retains the server project and all SQLite/KV data.
@@ -147,26 +148,13 @@ restoring the entire project. Include any external configuration and protect
 the backup as sensitive data. Project exports omit databases, uploaded files,
 secrets and schedules.
 
-### Legacy celld storage
-
-Existing celld stores live in `server/.celld/dev`. Keep them intact through
-migration and rollback. The following settings affect celld only.
-
-celld stores full copies of an object's database each time the object is unloaded
-and started again. The host keeps idle objects in memory, so this happens when the
-server restarts or celld unloads objects under memory pressure, not after each idle
-period. Setting `CELLD_IDLE_EVICT_S` unloads objects after that many idle seconds,
-and every later wake stores more copies. The host deletes copies that are older than
-one hour and no longer needed for recovery (`CELLD_LTX_RETENTION_SECS`, default
-`3600`). Deletion can take about ten minutes after the next write to that object.
-Set `CELLD_LTX_RETENTION_SECS=0` to keep every copy; storage then grows with each
-restart.
+When migrating an older project, retain `server/.celld/dev` and the
+corresponding configuration for rollback with the previous release.
 
 ### Network access
 
 For bucket-backed nodes, TLS, health checks and rollout guidance, see
-[workerd deployment](workerd-deployment.md) or the
-[legacy celld guide](celld-deployment.md).
+[workerd deployment](workerd-deployment.md).
 
 For a trusted reverse-proxy deployment, set the Worker binding
 `ARTIFACTS_PUBLIC_ORIGIN` to its exact external origin (for example,

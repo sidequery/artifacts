@@ -1,7 +1,7 @@
 # Self-host Artifacts with workerd
 
 For a single user, start with [the host command](daemon.md) or
-[Docker](docker.md). New installations run workerd v1.20261225.1. The same
+[Docker](docker.md). The host runs only workerd v1.20261225.1. The same
 Worker serves the gallery, HTTP MCP, artifact backends, files, and schedules.
 
 For an existing celld installation, choose the migration path **before**
@@ -47,16 +47,17 @@ The built-in startup-at-login service manages the default local configuration.
    ```
 
 2. Keep the prebuilt JavaScript, imported WASM modules and asset directory
-   together. In a source build, start from `dist/celld/wrangler.jsonc`, the
-   shared host template. Copy it to a private location outside the build
-   outputs. Set `main` to the path of `dist/worker-app/worker.js` and
+   together. In a source build, start from `dist/host/wrangler.jsonc`, the
+   prepared host template. Alternatively, `bun run prepare:host` generates
+   `wrangler.host.jsonc` from the root Wrangler file. Copy the template to
+   a private location outside the build outputs before adding deployment settings. Set `main` to the path of `dist/worker-app/worker.js` and
    `assets.directory` to `dist/cloudflare/assets`. Paths resolve relative to
    the configuration file. Absolute paths also work. In the container keep
    the paths relative to `/app/wrangler.jsonc`.
 3. Keep the Worker name, Durable Object classes, migrations, and storage
    bindings. These identify saved data. Set `vars.ENVIRONMENT` to
-   `production`, set `vars.ARTIFACTS_RUNTIME` to `workerd`, and set
-   `vars.ARTIFACTS_PUBLIC_ORIGIN` to the external HTTPS origin without a path.
+   `production` and `vars.ARTIFACTS_PUBLIC_ORIGIN` to the external HTTPS
+   origin without a path.
    [Configure sign-in](authentication.md#configure-workerd) before admitting
    traffic. A new Better Auth database needs an explicit schema bootstrap.
 4. Protect the configuration and state directory as sensitive data. Supply

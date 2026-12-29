@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { lstat, mkdtemp, open, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { artifactDataRoot, CELLD_VERSION } from "./celld-runtime";
+import { artifactDataRoot } from "./data-root";
 import { importHostKv } from "./celld-kv";
 import { readCelldStore } from "./celld-reader";
 import { assertCompatibleStorage, checkSidecars, storeHash, hostConfig, hostPaths, lockHost, readReceipt, resolveCelldNames, storageIdentity, storeStamp, type HostSettings } from "./host-state";
@@ -79,7 +79,7 @@ export async function migrateHost(options: MigrationOptions) {
         const receipt = join(dataDir, "artifacts-migration.json");
         await writeFile(receipt, JSON.stringify({
           version: 1, id, digest, databases, source: stamp, identity: storageIdentity(config), custom: !!options.config,
-          celld: CELLD_VERSION, workerd: WORKERD_VERSION, importedAt: new Date().toISOString(), counts,
+          celld: "0.6.1", workerd: WORKERD_VERSION, importedAt: new Date().toISOString(), counts,
         }) + "\n", { flag: "wx", mode: 0o600 });
         await flush(receipt);
         await flush(dataDir);
@@ -113,6 +113,6 @@ export async function rollbackHost(stateDir?: string) {
     await rm(paths.selected, { force: true });
     await rename(paths.data, retained);
     await flush(paths.project);
-    return { ok: true, runtime: "celld", retained, warning: "Later workerd writes remain in the retained directory. They were not applied to celld. Reconcile any scheduled work before restarting." };
+    return { ok: true, retained, source: paths.store, warning: "Use the previous release to run the original store. Reconcile later workerd writes and scheduled actions before restarting." };
   } finally { release(); }
 }

@@ -7,11 +7,11 @@ import { Miniflare, Response as RuntimeResponse } from "miniflare";
 import { LocalWorkerOperator } from "../scripts/native-worker/operator";
 import { legacyUsername } from "./native-worker/urls";
 
-const workerd = process.env.NATIVE_WORKER_WORKERD === "1";
-test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated app management retains native resources, isolates owners/secrets and recovers interrupted updates", async () => {
+const workerd = process.env.NATIVE_WORKER_INTEGRATION === "1";
+test.skipIf(!workerd)("authenticated app management retains native resources, isolates owners/secrets and recovers interrupted updates", async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-controller-"));
   const operatorToken = "operator-fixture-token-with-32-characters";
-  const operator = new LocalWorkerOperator({ root: join(directory, "operator"), token: operatorToken, runtime: workerd ? "workerd" : "celld", binary: workerd ? process.env.WORKERD_BIN : process.env.CELLD_BIN });
+  const operator = new LocalWorkerOperator({ root: join(directory, "operator"), token: operatorToken, binary: process.env.WORKERD_BIN });
   let runtime: Miniflare | undefined;
   try {
     await operator.start();
@@ -29,7 +29,7 @@ test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated 
     }
     const env: Record<string, any> = Object.fromEntries(Object.entries({
       ACCESS_TEAM_DOMAIN: "fixture.cloudflareaccess.com", ACCESS_AUD: "native-app-test", AUTH_MODE: "access",
-      NATIVE_CELLD_OPERATOR_URL: server.url.origin + "/", NATIVE_CELLD_OPERATOR_TOKEN: operatorToken, NATIVE_CELLD_TRUSTED_APPS: "true",
+      NATIVE_WORKERD_OPERATOR_URL: server.url.origin + "/", NATIVE_WORKERD_OPERATOR_TOKEN: operatorToken, NATIVE_WORKERD_TRUSTED_APPS: "true",
     }).map(([key, value]) => [key, { type: "text", value }]));
     const exports: Record<string, any> = {};
     for (const [binding, className] of Object.entries({ NATIVE_APPS: "NativeApps", LIBRARIES: "ArtifactLibrary", BACKENDS: "ArtifactBackend", LINKS: "ArtifactLinks", SCRIPTS: "ScriptLibrary", SCRIPT_BACKENDS: "ScriptBackend" })) {
@@ -37,7 +37,7 @@ test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated 
     }
     env.ASSETS = { type: "assets" }; env.LOADER = { type: "worker-loader" };
     let denyDeploy = false;
-    const options = { cf: false as const, port: 0, resourcePersistencePath: join(directory, "controller"), workers: [{ config: {
+    const options = { cf: false as const, port: 0, unsafeInspectDurableObjects: true, resourcePersistencePath: join(directory, "controller"), workers: [{ config: {
       name: "controller", type: "worker" as const, compatibilityDate: "2026-09-06", compatibilityFlags: ["nodejs_compat"],
       manifest: { mainModule: "worker.js", modulesRoot, modules }, env, exports,
       assets: { directory: join(import.meta.dir, "../dist/cloudflare/assets"), hasUserWorker: true, runWorkerFirst: true, htmlHandling: "none" as const },
@@ -59,7 +59,8 @@ test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated 
     const source = (await readFile(join(import.meta.dir, "../examples/native-worker/worker.ts"), "utf8")).replace("    const counter =", '    if (url.pathname === "/inspect") return Response.json({url:request.url,headers:Object.fromEntries(request.headers)});\n    const counter =');
     const manifest = JSON.parse(await readFile(join(import.meta.dir, "../examples/native-worker/app.json"), "utf8"));
     expect((await fetch(`${origin}/api/gallery`)).status).toBe(401);
-    const missing = await tool("app_write", { name: "fixture", source, manifest, provider: "celld-local", expected_revision: null });
+    expect((await tool("app_list", {})).payload.providers).toEqual(["workerd-local"]);
+    const missing = await tool("app_write", { name: "fixture", source, manifest, provider: "workerd-local", expected_revision: null });
     expect(missing.result.isError).toBe(true); expect(missing.payload.error).toContain("Missing declared app secret");
     expect((await invoke()).status).toBe(503);
     const withSecret = await tool("app_secrets", { name: "fixture", secrets: { API_TOKEN: "app-fixture-secret" } });
@@ -93,8 +94,9 @@ test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated 
     const original = read.active_revision;
     expect((await tool("app_read", { name: "fixture" }, bob)).response.status).toBe(404);
     expect((await invoke("fixture", bob)).status).toBe(404);
-    await tool("app_write", { name: "fixture", source, manifest, provider: "celld-local" }, bob);
-    const bobUrl = (await tool("app_read", { name: "fixture" }, bob)).payload.management_url;
+    await tool("app_write", { name: "fixture", source, manifest, provider: "workerd-local" }, bob);
+    const bobApp = (await tool("app_read", { name: "fixture" }, bob)).payload;
+    const bobUrl = bobApp.management_url;
     expect(bobUrl).toBe(origin + "/users/nico2/test/fixture/");
     const newEmail = await assertion("bob", "different@second.example");
     expect((await tool("app_read", { name: "fixture" }, newEmail)).payload.management_url).toBe(bobUrl);
@@ -122,8 +124,17 @@ test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated 
     expect(unavailable.result.isError).toBe(true); expect(unavailable.payload.status).toBe("recovery-required");
     expect(unavailable.payload.desired_revision).not.toBe(unavailable.payload.active_revision);
     expect((await invoke()).status).toBe(503);
+    // Simulate an imported controller at the restart boundary. Its app IDs,
+    // desired revisions and pending recovery must survive the provider rename.
+    const storage = await runtime.unsafeGetDurableObjectStorage("controller", "NativeApps", { name: "deployment" });
+    await storage.exec("update native_apps set provider='celld-local' where id=?", read.id);
+    await storage.exec("update native_apps set provider='celld-fleet' where id=?", bobApp.id);
     await runtime.dispose(); runtime = new Miniflare(options); origin = (await runtime.ready).origin;
-    expect((await tool("app_read", { name: "fixture" })).payload.status).toBe("recovery-required");
+    expect((await tool("app_read", { name: "fixture" })).payload).toMatchObject({
+      id: read.id, provider: "workerd-local", status: "recovery-required", desired_revision: unavailable.payload.desired_revision,
+    });
+    expect((await tool("app_read", { name: "fixture" }, bob)).payload).toMatchObject({ id: bobApp.id, provider: "workerd-fleet" });
+    expect((await invoke("fixture", bob)).status).toBe(503);
     denyDeploy = false;
     expect((await tool("app_reconcile", { name: "fixture" })).result.isError).toBe(false);
     expect(await (await invoke()).json()).toMatchObject({ count: 5, visits: 5, greeting: "Recovered update" });
@@ -146,7 +157,7 @@ test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated 
     expect(await nested.json()).toMatchObject({ url: origin + "/inspect" + query });
     expect((await tool("app_secrets", { name: "fixture" }, bob, "team")).payload.names).toEqual(["API_TOKEN"]);
     // Reusing the former logical name must allocate a new physical app and fresh storage.
-    await tool("app_write", { name: "fixture", source, manifest, provider: "celld-local", expected_revision: null });
+    await tool("app_write", { name: "fixture", source, manifest, provider: "workerd-local", expected_revision: null });
     await tool("app_secrets", { name: "fixture", secrets: { API_TOKEN: "replacement-secret" } });
     expect(await (await invoke()).json()).toMatchObject({ count: 1, visits: 1 });
   } finally { await runtime?.dispose(); await operator.close(); await rm(directory, { recursive: true, force: true }); }

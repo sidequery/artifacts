@@ -23,7 +23,7 @@ async function verify(path: string, expected: string, label: string, signal?: Ab
 }
 
 export async function ensureManagedRuntime(options: RuntimeOptions, runtime: {
-  name: "workerd" | "celld";
+  name: "workerd";
   repository: string;
   version: string;
   artifact: RuntimeArtifact;

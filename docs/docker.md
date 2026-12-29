@@ -19,29 +19,40 @@ up the volume. Allow 60 seconds for graceful shutdown.
 
 ## Upgrade a celld volume
 
-Keep mounting the **same volume at the same path**. A new volume uses workerd
-v1.20261225.1 under `/app/.celld/workerd`. An existing celld 0.6.1 volume uses
-`/app/.celld/dev` until you explicitly migrate. Changing the image alone leaves
-the active runtime on celld.
+Keep mounting the **same volume at the same path**. The image runs only
+workerd v1.20261225.1. Its data lives under `/app/.celld/workerd`. The host
+refuses startup if it finds an unmigrated store in `/app/.celld/dev`.
+Keep the previous image and its configuration for rollback.
 
 Stop the old container and disable any other supervisor that might restart it.
 Back up the entire stopped volume and the deployment configuration. Using the
-new image with that volume, run the preflight check before the migration.
-Set `IMAGE` to the new image's pinned tag or digest.
+new image with that volume, run the migration. Set `IMAGE` to the new
+image's pinned tag or digest. An optional rehearsal adds a full round of
+temporary writes. The migration verifies its results even if you skip the
+rehearsal.
 
 ```sh
 docker stop -t 60 artifacts
+# Optional rehearsal
 docker run --rm -v artifacts-data:/app/.celld "$IMAGE" migrate --check
 docker run --rm -v artifacts-data:/app/.celld "$IMAGE" migrate
 ```
 
-Use the same pinned image for both commands and for the new serving container.
-If you mount a custom configuration, supply it to each command too. For
-an explicit `--config FILE`, use the same option at migration and startup. Replace
-the old container with one using the new image and the same volume. Starting
-an older image can write to the retained celld data. Rehearse
-[validation and rollback](workerd-migration.md) before allowing writes.
-For a bucket-backed fleet use [fleet migration](workerd-fleet-migration.md).
+Replace the stopped container with one using the same pinned image and
+volume as the migration. Supply the same custom configuration mount and
+`--config FILE` option, if any, at migration and startup. Follow the
+[validation steps](workerd-migration.md) before allowing writes. For a
+bucket-backed fleet use [fleet migration](workerd-fleet-migration.md).
+
+To prepare a rollback, stop the new container and keep ingress closed.
+
+```sh
+docker run --rm -v artifacts-data:/app/.celld "$IMAGE" rollback
+```
+
+The command retains workerd data separately. Reconcile any later writes
+and scheduled actions before running the previous image with the original
+volume and configuration.
 
 ## Configure network access
 
@@ -56,16 +67,13 @@ Use `dist/worker-app/worker.js` for `main` and `dist/cloudflare/assets` for the
 assets directory. The file must be readable by UID 65532. Variables passed
 with `docker -e` do not replace Wrangler `vars`.
 
-The image accepts `host`, `migrate` and `rollback` after the image name. It
-also accepts legacy celld commands such as `dev` and `deploy`. To inspect
-the runtime tools directly, override the entrypoint with
-`--entrypoint /usr/local/bin/workerd` or `--entrypoint /usr/local/bin/celld`
-and pass `--help` after the image name.
+The image runs `artifacts host` by default. Pass host options or a subcommand
+directly after the image name, for example `"$IMAGE" --port 4787`.
 
 ## Build and publish the image
 
-The image includes the Bun launcher, packaged Worker, workerd, and the legacy
-celld and esbuild executables. The distroless runtime runs as UID/GID 65532
+The image includes the Bun launcher, packaged Worker and workerd.
+The distroless runtime runs as UID/GID 65532
 without Node, a shell, or a `node_modules` directory.
 
 For maintainers working from a source checkout:

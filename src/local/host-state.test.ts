@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   assertCompatibleStorage, celldId, checkWorkerdState, hostConfig, hostPaths, resolveCelldNames,
-  selectRuntime, storageIdentity, validateClusterSource,
+  requireWorkerdState, storageIdentity, validateClusterSource,
 } from "./host-state";
 import type { CelldCell } from "./celld-reader";
 
@@ -64,10 +64,11 @@ test("state selection refuses missing databases and conflicting unverified data,
     await writeFile(join(project,".dev.vars"), "# ignored\nACCESS_TEAM_DOMAIN='example'\nVALUE=\"value=ok\"\n");
     expect((await hostConfig(paths,file)).config.vars.VALUE).toBe("value=ok");
     await mkdir(join(paths.legacy,"dev"),{recursive:true});
-    await expect(selectRuntime(paths)).rejects.toThrow("Incomplete");
+    await expect(requireWorkerdState(paths)).rejects.toThrow("Incomplete");
     await writeFile(paths.store,"fixture");
+    await expect(requireWorkerdState(paths)).rejects.toThrow("artifacts host migrate");
     await mkdir(paths.data);
-    await expect(selectRuntime(paths)).rejects.toThrow("Both");
+    await expect(requireWorkerdState(paths)).rejects.toThrow("Both");
     await writeFile(paths.receipt,JSON.stringify({version:1,id:"test",digest:"a".repeat(64),source:"old",identity,databases:["lost.sqlite"]}));
     await expect(checkWorkerdState(paths,config,{})).rejects.toThrow("missing");
   } finally { await rm(project,{recursive:true,force:true}); }

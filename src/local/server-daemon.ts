@@ -4,9 +4,9 @@ import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/prom
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import { artifactDataRoot, ensureCelldRuntime } from "./celld-runtime";
+import { artifactDataRoot } from "./data-root";
 import { ensureWorkerdRuntime } from "./workerd-runtime";
-import { hostPaths, selectRuntime } from "./host-state";
+import { hostPaths, requireWorkerdState } from "./host-state";
 import { CLI_ENTRY, PLUGIN_ROOT } from "../paths";
 
 export const SERVER_PORT = 4786;
@@ -132,7 +132,7 @@ function serverArguments(input: { execPath: string; cliEntry: string; port: numb
 
 function embeddedEnvironment() {
   if (process.env.BUN_BE_BUN !== "1") return [];
-  return ["BUN_BE_BUN", "ARTIFACTS_BUNDLED_WORKERD", "ARTIFACTS_BUNDLED_CELLD", "ARTIFACTS_BUNDLED_ESBUILD"]
+  return ["BUN_BE_BUN", "ARTIFACTS_BUNDLED_WORKERD"]
     .filter(key => process.env[key]).map(key => [key, process.env[key]!] as const);
 }
 
@@ -290,12 +290,11 @@ export class ServerDaemonManager {
       }
     });
     this.prepareRuntime = dependencies.prepareRuntime ?? (async dataRoot => {
-      if (!existsSync(join(PLUGIN_ROOT, "dist", "celld", "wrangler.jsonc"))) {
+      if (!existsSync(join(PLUGIN_ROOT, "dist", "host", "wrangler.jsonc"))) {
         throw new Error("Packaged Artifact server assets are missing. From a source checkout, run bun run build:package first.");
       }
-      const runtime = await selectRuntime(hostPaths(this.paths.stateDir));
-      const install = runtime === "workerd" ? ensureWorkerdRuntime : ensureCelldRuntime;
-      await install({ dataRoot, notify: message => console.error(message) });
+      await requireWorkerdState(hostPaths(this.paths.stateDir));
+      await ensureWorkerdRuntime({ dataRoot, notify: message => console.error(message) });
     });
   }
 

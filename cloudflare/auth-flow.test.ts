@@ -11,8 +11,8 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
 import { symmetricDecrypt } from "better-auth/crypto";
 import { startOidcFixture } from "../e2e/oidc-fixture";
-import { nativeRuntime } from "../e2e/native-runtime";
-import { startNativeAuthRuntime } from "../e2e/celld-auth-runtime";
+import { workerdIntegration } from "../e2e/native-runtime";
+import { startNativeAuthRuntime } from "../e2e/workerd-auth-runtime";
 
 let runtime: Miniflare;
 let nativeHost: Awaited<ReturnType<typeof startNativeAuthRuntime>> | undefined;
@@ -39,7 +39,7 @@ beforeAll(async () => {
     ARTIFACTS_SERVICE_TOKENS: JSON.stringify({ "integration-bot": createHash("sha256").update(serviceToken).digest("hex") }),
     BETTER_AUTH_OIDC_PROVIDERS: JSON.stringify([{ providerId: "company", discoveryUrl: `${fixture.origin}/.well-known/openid-configuration`, clientId: "artifact-test", clientSecret: "fixture-only-not-real-secret", scopes: ["openid", "profile", "email"], pkce: true }]),
   };
-  if (nativeRuntime === "workerd" || process.env.CELLD_AUTH_INTEGRATION === "1") {
+  if (workerdIntegration) {
     nativeHost = await startNativeAuthRuntime({ port, bindings: configuration });
     browser = await chromium.launch({ headless: true });
     return;

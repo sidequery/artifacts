@@ -10,7 +10,7 @@ import { compilePluginSource } from "./compiler";
 import { scriptRuntimeConfig } from "./script-runtime";
 
 /** Without a `PLUGINS` binding there are no runtime plugins; build-time plugins are unaffected. */
-export type RuntimePluginEnvironment = { PLUGINS?: R2Bucket; LOADER?: WorkerLoader; ARTIFACTS_RUNTIME?: string };
+export type RuntimePluginEnvironment = { PLUGINS?: R2Bucket; LOADER?: WorkerLoader };
 export type LoadedRuntimePlugin = {
   description: RuntimePluginDescription;
   /** SHA-256 of the source; part of the isolate cache key. */
@@ -29,7 +29,6 @@ const sources = new Map<string, { at: number; source: { text: string; hash: stri
 const compiled = new Map<string, Promise<LoadedRuntimePlugin>>();
 let catalog: { at: number; plugins: PluginInfo[] } | undefined;
 
-function runtimeConfig(env: RuntimePluginEnvironment) { return scriptRuntimeConfig(env.ARTIFACTS_RUNTIME); }
 
 async function readSource(bucket: R2Bucket, key: string) {
   const object = await bucket.get(key);
@@ -45,7 +44,7 @@ async function load(env: RuntimePluginEnvironment, name: string, source: { text:
   if (!env.LOADER) throw new Error("Runtime plugins need the LOADER binding");
   const build = await compilePluginSource(source.text);
   if (!build.ok) throw new Error(`Plugin ${name} did not compile: ${build.error}`);
-  const config = runtimeConfig(env);
+  const config = scriptRuntimeConfig();
   const worker = env.LOADER.get(`runtime-plugin-describe:${source.hash}`, async () => ({ ...config, mainModule: "plugin.js", modules: { "plugin.js": build.js }, env: {} }));
   const response = await worker.getEntrypoint().fetch(new Request("https://plugin.invalid/describe", { method: "POST", signal: AbortSignal.timeout(10_000) }));
   const description = parseRuntimePluginDescription(await response.json(), name);
@@ -126,7 +125,7 @@ export async function callRuntimePlugin(plugin: LoadedRuntimePlugin, operation: 
     if (typeof value !== "string") throw new PluginError("Plugin configuration unavailable", 500);
     secrets[name] = value;
   }
-  const config = runtimeConfig(env);
+  const config = scriptRuntimeConfig();
   const key = createHash("sha256").update(JSON.stringify(["runtime-plugin", plugin.description.name, plugin.hash, secrets, config])).digest("hex");
   const worker = env.LOADER!.get(key, async () => ({ ...config, mainModule: "plugin.js", modules: { "plugin.js": plugin.module }, env: secrets }));
   // The isolate enforces the same deadline; this bounds a module that never answers.

@@ -200,10 +200,10 @@ function deployments(cells: CelldCell[], config: HostConfig) {
         )
         .all();
       for (const row of rows) {
-        const endpoint = config.vars?.NATIVE_CELLD_FLEET_OPERATOR_URL;
+        const endpoint = config.vars?.NATIVE_WORKERD_FLEET_OPERATOR_URL;
         if (
           !endpoint ||
-          config.vars?.NATIVE_CELLD_TRUSTED_APPS !== "true" ||
+          config.vars?.NATIVE_WORKERD_TRUSTED_APPS !== "true" ||
           new URL(endpoint).href !== JSON.parse(row.provider_state).operatorOrigin
         ) {
           throw new Error("Preserve the native fleet operator URL and trusted-app setting");
@@ -288,7 +288,7 @@ export async function migrateFleet(options: SourceOptions) {
   const { apply, destination, source, fleet } = options;
   if (!process.env.WORKERD_CLUSTER_KEY && !process.env.WORKERD_CLUSTER_KEY_FILE && apply)
     throw new Error("Set WORKERD_CLUSTER_KEY before import");
-  const token = process.env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN;
+  const token = process.env.NATIVE_WORKERD_FLEET_OPERATOR_TOKEN;
   if (fleet && apply && (!token || token.length < 32))
     throw new Error("Set the native operator token before publication");
   const configPath = resolve(options.config);

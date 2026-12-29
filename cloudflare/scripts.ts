@@ -52,7 +52,7 @@ export class ScriptLibrary extends DurableObject<unknown> {
     if (!row) throw new Error("script not found");
     return row;
   }
-  // The caller owns the transaction; celld does not support nested transactions.
+  // The caller owns the transaction.
   private save(input: {workspace: string; name: string; source: string; project?: ArtifactProject}, reason: string, restoredFrom: string | null = null) {
     const {workspace,name} = key(input), code = source(input.source), updated_at = new Date().toISOString();
     const current = this.sql.exec<Row>("select * from scripts where workspace=? and name=?",workspace,name).toArray()[0];

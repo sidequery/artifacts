@@ -6,14 +6,14 @@ import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { chromium, type Browser } from "playwright";
-import { prepareCelldConfig } from "../scripts/prepare-celld";
-import { nativeRuntime, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
+import { prepareHostConfig } from "../scripts/prepare-host";
+import { workerdIntegration, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
 import { openGallerySubscription } from "../src/test/gallery-subscription";
 
 const root = resolve(import.meta.dir, "..");
-const enabled = nativeRuntime === "workerd" || process.env.CELLD_INTEGRATION === "1";
+const enabled = workerdIntegration;
 const nativeTest = enabled ? test : test.skip;
-const esbuild = process.env.CELLD_ESBUILD ?? resolve(root, "node_modules/.bin/esbuild");
+const esbuild = resolve(root, "node_modules/.bin/esbuild");
 const clientSource = await Bun.file(resolve(root, "examples/counter.artifact.tsx")).text();
 const serverV1 = `
 import { DurableObject } from "cloudflare:workers";
@@ -43,7 +43,7 @@ async function startHost(compiler?: string) {
 }
 
 async function withClient<T>(run: (client: Client) => Promise<T>) {
-  const client = new Client({ name: `artifact-${nativeRuntime}-test`, version: "1" });
+  const client = new Client({ name: `artifact-workerd-test`, version: "1" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`)));
     return await run(client);
@@ -72,12 +72,12 @@ async function request(client: Client, method: string) {
 
 beforeAll(async () => {
   if (!enabled) return;
-  if (!existsSync(esbuild)) throw new Error(`esbuild was not found at ${esbuild}; run bun install or set CELLD_ESBUILD`);
+  if (!existsSync(esbuild)) throw new Error(`esbuild was not found at ${esbuild}; run bun install`);
   if (!existsSync(resolve(root, "dist/worker-app/worker.js"))) throw new Error("missing dist/worker-app/worker.js; run bun run build:cloudflare");
   project = await mkdtemp(join(tmpdir(), "artifact-native-test-"));
   await cp(resolve(root, "dist/worker-app"), join(project, "dist/worker-app"), { recursive: true });
   await cp(resolve(root, "dist/cloudflare/assets"), join(project, "dist/cloudflare/assets"), { recursive: true });
-  await prepareCelldConfig(resolve(root, "wrangler.jsonc"), join(project, "wrangler.jsonc"));
+  await prepareHostConfig(resolve(root, "wrangler.jsonc"), join(project, "wrangler.jsonc"));
   port = reservePort();
   baseUrl = `http://127.0.0.1:${port}`;
   await startHost();
@@ -90,7 +90,7 @@ afterAll(async () => {
   if (project) await rm(project, { recursive: true, force: true });
 });
 
-nativeTest(`gallery subscriptions deliver MCP writes on ${nativeRuntime} and reconnect after restart`, async () => {
+nativeTest(`gallery subscriptions deliver MCP writes on workerd and reconnect after restart`, async () => {
   const subscription = await openGallerySubscription(`${baseUrl}/api/gallery/subscribe`);
   const other = await openGallerySubscription(`${baseUrl}/api/gallery/subscribe?workspace=other`);
   const writeScript = () => withClient(async client => {
@@ -112,7 +112,7 @@ nativeTest(`gallery subscriptions deliver MCP writes on ${nativeRuntime} and rec
   } finally { reconnected.close(); }
 }, 120_000);
 
-nativeTest(`gallery HTTP events deliver changes on ${nativeRuntime} without a public WebSocket upgrade`, async () => {
+nativeTest(`gallery HTTP events deliver changes on workerd without a public WebSocket upgrade`, async () => {
   const abort = new AbortController();
   const response = await fetch(`${baseUrl}/api/gallery/events`, { signal: abort.signal });
   expect(response.status).toBe(200);
@@ -139,7 +139,7 @@ nativeTest(`gallery HTTP events deliver changes on ${nativeRuntime} without a pu
   } finally { abort.abort(); await reader.cancel().catch(() => {}); }
 }, 30_000);
 
-nativeTest(`runs native artifact SQLite and KV across code update and ${nativeRuntime} restart`, async () => {
+nativeTest(`runs native artifact SQLite and KV across code update and workerd restart`, async () => {
   await withClient(async client => {
     await write(client, serverV1);
     expect(await request(client, "POST")).toEqual({ code: 1, value: 1, kv: 1 });
@@ -243,7 +243,7 @@ nativeTest(`saved artifact bundles serve after restart with native compilation d
   } finally { await rm(marker, { force: true }); }
 }, 180_000);
 
-nativeTest(`per-artifact R2 files persist across ${nativeRuntime} restart and use native binary transfers`, async () => {
+nativeTest(`per-artifact R2 files persist across workerd restart and use native binary transfers`, async () => {
   let fileId = "";
   const bytes = Buffer.alloc(2 * 1024 * 1024, 239);
   const files = async (client: Client, name: string, request: Record<string, unknown>) => {

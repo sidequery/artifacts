@@ -3,15 +3,14 @@
 Artifacts is one package with two execution paths. `artifacts web`, filesystem commands,
 and stdio MCP use Bun with local artifact files and a history database. The hosted
 application uses Workers and Durable Objects. It runs on Cloudflare or through
-the self-hosted runtime (`artifacts host`). New local installations use workerd.
-Existing celld installations keep their storage until an explicit
-[migration](workerd-migration.md).
+workerd (`artifacts host`). A host with existing celld data requires an
+[offline migration](workerd-migration.md) before startup.
 
 | Location | Responsibility |
 | --- | --- |
 | `src/cli.ts` | Public CLI entrypoint, including the Herdr plugin's list/open actions |
 | `src/service.ts`, `artifactFile.ts`, `history.ts`, `compile.ts`, `typecheck.ts` | Bun filesystem artifact operations |
-| `src/local/` | `preview-daemon.ts` manages Bun previews. `server-daemon.ts` manages the host through launchd/systemd. `server.ts` launches the runtime. `workerd-config.ts` prepares native bindings. `workerd-runtime.ts` and `celld-runtime.ts` pin host executables. |
+| `src/local/` | `preview-daemon.ts` manages Bun previews. `server-daemon.ts` manages the host through launchd/systemd. `server.ts` launches the runtime. `workerd-config.ts` prepares native bindings. `workerd-runtime.ts` pins the executable. |
 | `src/mcp/` | Shared MCP tool schemas (`tools.ts`), artifact guide (`guide.ts`), and app contract (`app-contract.ts`); Bun tool dispatch (`local-tools.ts`), stdio framing/transport (`protocol.ts`, `stdio.ts`), and app HTML/local preview assembly (`app.ts`) |
 | `src/sdk/` | Public artifact authoring API, components, hooks, and native server helpers |
 | `src/runtime/` | Browser entrypoints and bridges for Herdr, MCP Apps, and hosted artifacts |

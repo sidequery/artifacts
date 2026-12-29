@@ -166,11 +166,7 @@ function hostOutbound(options: WorkerdConfigOptions, services: string[]) {
   }
   route(vars.RUNNER_STATUS_URL, ["/api/status", "/api/status/history", "/api/status/system"]);
   route(options.samplerOrigin ?? vars.SYSTEM_STATS_URL, ["/metrics"], true);
-  route(vars.NATIVE_CELLD_OPERATOR_URL, ["/deploy", "/apps/"]);
-  if (!options.fleetRouterOrigin && vars.NATIVE_CELLD_FLEET_OPERATOR_URL) {
-    const endpoint = new URL(vars.NATIVE_CELLD_FLEET_OPERATOR_URL);
-    route(endpoint, [new URL("deploy", endpoint).pathname]);
-  }
+  route(vars.NATIVE_WORKERD_OPERATOR_URL, ["/deploy", "/apps/"]);
   for (const value of options.config.artifacts_workerd?.private_origins ?? []) addRoute(privateOrigin(value), ["/"]);
   if (!routes.length) return "internet";
   const proxy = `export default {fetch(request, env) {
@@ -206,8 +202,7 @@ export async function writeWorkerdConfig(options: WorkerdConfigOptions): Promise
     if (bindings.has(key)) throw new Error(`Duplicate workerd binding ${key}`);
     bindings.set(key, service(key, value));
   }
-  for (const [key, raw] of Object.entries(config.vars ?? {})) {
-    const value = key === "ARTIFACTS_RUNTIME" && raw === "celld" ? "workerd" : raw;
+  for (const [key, value] of Object.entries(config.vars ?? {})) {
     bind(key, typeof value === "string" ? `text = ${quote(value)}` : `json = ${json(value)}`);
   }
   for (const key of config.secrets?.required ?? []) bind(key, `fromEnvironment = ${quote(key)}`);

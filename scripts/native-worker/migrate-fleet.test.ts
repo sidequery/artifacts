@@ -9,6 +9,18 @@ import { CreateBucketCommand, ListBucketsCommand, PutObjectCommand, S3Client } f
 import { launchMaintenance } from "../../src/local/workerd-import";
 import { inventory, migrateFleet, migrationStores } from "./migrate-fleet";
 import { requireFleetMigrationComplete, workerdBucket } from "./fleet-workerd";
+import { readFleetRegistry } from "../../cloudflare/native-worker/fleet-contract";
+
+test("fleet import rejects duplicate identities in the celld source registry", () => {
+  const app = "11111111-1111-4111-8111-111111111111";
+  const script_name = `art-app-${app.replaceAll("-", "")}`, version = "b".repeat(16);
+  const entry = {
+    app, revision: "a".repeat(64), crons: [], queues: [],
+    pointer: { script_name, version, prefix: `deploy/${script_name}/${version}`, rollout: { percent: 100 } },
+  };
+  expect(readFleetRegistry({ schema_version: 1, apps: [entry] }).apps).toEqual([entry]);
+  expect(() => readFleetRegistry({ schema_version: 1, apps: [entry, entry] })).toThrow("Invalid native fleet app");
+});
 
 test("fleet migration rejects overlapping prefixes before connecting to S3", () => {
   const client = new S3Client({ region: "us-east-1" });
@@ -70,7 +82,7 @@ test.skipIf(process.env.WORKERD_FLEET_MIGRATION !== "1")(
       AWS_REGION: "us-east-1",
       AWS_ENDPOINT_URL_S3: endpoint,
       AWS_ENDPOINT_URL: endpoint,
-      NATIVE_CELLD_FLEET_OPERATOR_TOKEN: "artifacts-fleet-test-operator-temporary",
+      NATIVE_WORKERD_FLEET_OPERATOR_TOKEN: "artifacts-fleet-test-operator-temporary",
       WORKERD_CLUSTER_KEY: Buffer.from(randomBytes(32)).toString("hex"),
       ARTIFACTS_BUNDLED_WORKERD: workerd,
     };

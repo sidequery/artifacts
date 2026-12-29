@@ -2,12 +2,12 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { nativeRuntime, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
+import { workerdIntegration, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
 import { Miniflare } from "miniflare";
 import type { ArtifactHttpResponse } from "../src/httpTypes";
 
 let runtime: Miniflare;
-const native = nativeRuntime === "workerd" || process.env.CELLD_BACKEND_INTEGRATION === "1";
+const native = workerdIntegration;
 let directory = "", url = "";
 let host: RunningNative | undefined;
 async function startNative() {
@@ -21,7 +21,6 @@ beforeAll(async () => {
     url = `http://127.0.0.1:${reservePort()}`;
     await Bun.write(join(directory, "worker.js"), await build.outputs[0]!.text());
     await Bun.write(join(directory, "wrangler.jsonc"), JSON.stringify({ name: "backend-test", main: "worker.js", compatibility_date: "2026-09-06", compatibility_flags: ["nodejs_compat"],
-      vars: { ARTIFACTS_RUNTIME: nativeRuntime },
       durable_objects: { bindings: [{ name: "BACKENDS", class_name: "ArtifactBackend" }, { name: "LIBRARIES", class_name: "ArtifactLibrary" }] }, migrations: [{ tag: "v1", new_sqlite_classes: ["ArtifactBackend", "ArtifactLibrary"] }],
       worker_loaders: [{ binding: "LOADER" }],
     }));

@@ -1,8 +1,9 @@
 # Move a local Artifacts or Canvas host to workerd
 
-A fresh host runs workerd. If the host finds an existing celld 0.6.1 store, it
-continues using celld until you migrate it. Updating the package alone does
-not switch the data store. The same commands work with the standalone executable.
+The host runs only workerd. It refuses to serve an unmigrated celld 0.6.1
+store and prints migration instructions. Upgrading the package does not
+convert data. The standalone executable supports the same commands.
+Retain the previous release for rollback.
 
 This procedure applies to one stopped host. For [bucket-backed nodes](workerd-fleet-migration.md)
 or a [local native Worker operator](native-worker-operator.md#move-an-existing-celld-operator),
@@ -37,11 +38,16 @@ does not need conversion.
    read with celld's single-line quoting rules. Supply required environment
    bindings to the launcher. Protect the generated configuration and data
    directory as secret-bearing files.
+5. If you run native apps, update your custom controller settings to the
+   `NATIVE_WORKERD_*` names for the [local operator](native-worker-operator.md)
+   or [fleet publisher](native-worker-fleet.md). Preserve the operator URL
+   and credentials. Migration converts saved provider identities to
+   `workerd-local` or `workerd-fleet`.
 
 ## Import and check
 
 ```sh
-artifacts host stop
+# Optional full rehearsal
 artifacts host migrate --check
 artifacts host migrate
 artifacts host start
@@ -84,19 +90,24 @@ before removing scratch data.
 
 ## Roll back
 
+Block ingress and stop the new host, including any supervisor or watchdog.
+Use the new CLI for the rollback step. For a background host, use these commands.
+
 ```sh
 artifacts host stop
 artifacts host rollback
-artifacts host start
 ```
 
-Stop the new host first and keep ingress closed. Rollback verifies the old
-store's content digest, moves the workerd directory to the retained path it
-prints, and selects the original celld data. It does not merge later writes.
-Reconcile those writes and any completed scheduled actions before starting
-celld. Its original alarms may otherwise repeat actions already performed by
-workerd. If you changed runtimes for a native operator, revert that separately.
-Keep both sets of data until you have verified recovery.
+The command verifies the old store's content digest and moves the workerd
+directory to the retained path it prints. The source stays intact. This
+release cannot run the old store. Reconcile later writes and completed
+scheduled actions before restarting. The original alarms may otherwise
+repeat actions that workerd already performed.
+
+Restore the **previous release** with its original configuration, Worker
+bundle, startup command and store. Revert the native operator separately
+if you migrated one. Keep both sets of data until you verify recovery.
+Never run the two installations against the same workloads at once.
 
 ## If conversion stops
 

@@ -5,11 +5,11 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { prepareCelldConfig } from "../scripts/prepare-celld";
-import { nativeRuntime, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
+import { prepareHostConfig } from "../scripts/prepare-host";
+import { workerdIntegration, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
 
 const root = resolve(import.meta.dir, "..");
-const enabled = nativeRuntime === "workerd" || process.env.CELLD_INTEGRATION === "1";
+const enabled = workerdIntegration;
 const nativeTest = enabled ? test : test.skip;
 const plugins = { binding: "PLUGINS", bucket_name: "artifacts-plugins" };
 let project = "";
@@ -24,7 +24,7 @@ beforeAll(async () => {
   await cp(join(root, "dist/worker-app"), join(project, "dist/worker-app"), { recursive: true });
   await cp(join(root, "dist/cloudflare/assets"), join(project, "dist/cloudflare/assets"), { recursive: true });
   const configPath = join(project, "wrangler.jsonc");
-  const config = await prepareCelldConfig(join(root, "wrangler.jsonc"), configPath);
+  const config = await prepareHostConfig(join(root, "wrangler.jsonc"), configPath);
   config.r2_buckets = [...(config.r2_buckets as unknown[] ?? []), plugins];
   config.vars = { ...(config.vars as Record<string, unknown>), PLUGIN_WAREHOUSE_TOKEN: "warehouse-test-token", HOST_ONLY_SECRET: "host-only-value" };
   const port = reservePort();
@@ -46,8 +46,8 @@ afterAll(async () => {
   if (project) await rm(project, { recursive: true, force: true });
 });
 
-nativeTest(`a published plugin source compiles and runs in its own isolate on ${nativeRuntime}`, async () => {
-  const client = new Client({ name: `runtime-plugin-${nativeRuntime}`, version: "1" });
+nativeTest(`a published plugin source compiles and runs in its own isolate on workerd`, async () => {
+  const client = new Client({ name: `runtime-plugin-workerd`, version: "1" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp?workspace=test`)));
     const listed = await client.callTool({ name: "plugins_list", arguments: {} });

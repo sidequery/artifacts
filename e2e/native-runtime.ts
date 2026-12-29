@@ -1,19 +1,14 @@
 import { join, resolve } from "node:path";
-import { ensureCelldRuntime } from "../src/local/celld-runtime";
 import { writeWorkerdConfig } from "../src/local/workerd-config";
 import { ensureWorkerdRuntime } from "../src/local/workerd-runtime";
 
 const root = resolve(import.meta.dir, "..");
-export const nativeRuntime = process.env.WORKERD_INTEGRATION === "1" ? "workerd" : "celld";
+export const workerdIntegration = process.env.WORKERD_INTEGRATION === "1";
 const cache = join(root, ".artifacts/test-runtimes");
 let executable: Promise<string> | undefined;
 
 async function runtimeBinary() {
-  if (nativeRuntime === "workerd") {
-    return process.env.WORKERD_BIN ? resolve(process.env.WORKERD_BIN) : ensureWorkerdRuntime({ dataRoot: cache });
-  }
-  const binary = process.env.CELLD_BIN ?? Bun.which("celld");
-  return binary ? resolve(binary) : ensureCelldRuntime({ dataRoot: cache });
+  return process.env.WORKERD_BIN ? resolve(process.env.WORKERD_BIN) : ensureWorkerdRuntime({ dataRoot: cache });
 }
 
 export function reservePort() {
@@ -38,20 +33,14 @@ export async function startNativeRuntime(options: {
   const { project, port, readyPath = "/health" } = options;
   const binary = await (executable ??= runtimeBinary());
   const env = { ...process.env };
-  let command: string[];
-  if (nativeRuntime === "workerd") {
-    const config = Bun.JSONC.parse(await Bun.file(join(project, "wrangler.jsonc")).text()) as Record<string, unknown>;
-    const path = await writeWorkerdConfig({
-      project, port, config, dataDir: join(project, ".workerd"),
-      allowLoopbackForTests: options.allowLoopbackForTests,
-    });
-    command = [binary, "serve", "--experimental", path];
-    // The archived bundle test places a guarded esbuild first on PATH.
-    if (options.esbuild) env.PATH = `${project}:${env.PATH ?? ""}`;
-  } else {
-    env.CELLD_ESBUILD = options.esbuild ?? process.env.CELLD_ESBUILD ?? join(root, "node_modules/.bin/esbuild");
-    command = [binary, "dev", project, "--host", "127.0.0.1", "--port", String(port), "--no-watch", "--logs"];
-  }
+  const config = Bun.JSONC.parse(await Bun.file(join(project, "wrangler.jsonc")).text()) as Record<string, unknown>;
+  const path = await writeWorkerdConfig({
+    project, port, config, dataDir: join(project, ".workerd"),
+    allowLoopbackForTests: options.allowLoopbackForTests,
+  });
+  const command = [binary, "serve", "--experimental", path];
+  // The archived bundle test places a guarded esbuild first on PATH.
+  if (options.esbuild) env.PATH = `${project}:${env.PATH ?? ""}`;
 
   const child = Bun.spawn(command, { cwd: project, env, stdout: "pipe", stderr: "pipe" });
   let output = "";
@@ -63,7 +52,7 @@ export async function startNativeRuntime(options: {
   const drained = Promise.all([capture(child.stdout), capture(child.stderr)]);
   async function stop() {
     if (child.exitCode === null && !child.signalCode) {
-      child.kill(nativeRuntime === "workerd" ? "SIGTERM" : "SIGINT");
+      child.kill("SIGTERM");
       const timeout = setTimeout(() => child.kill("SIGKILL"), 10_000);
       try { await child.exited; } finally { clearTimeout(timeout); }
     }
@@ -76,7 +65,7 @@ export async function startNativeRuntime(options: {
     while (Date.now() < deadline) {
       if (child.exitCode !== null || child.signalCode) {
         await drained;
-        throw new Error(`${nativeRuntime} exited before readiness:\n${output}`);
+        throw new Error(`workerd exited before readiness:\n${output}`);
       }
       try {
         const response = await fetch(`http://127.0.0.1:${port}${readyPath}`, { redirect: "manual", signal: AbortSignal.timeout(1000) });
@@ -88,7 +77,7 @@ export async function startNativeRuntime(options: {
       } catch (error) { lastResponse = String(error); }
       await Bun.sleep(100);
     }
-    throw new Error(`${nativeRuntime} did not become ready (${lastResponse}):\n${output}`);
+    throw new Error(`workerd did not become ready (${lastResponse}):\n${output}`);
   } catch (error) {
     await stop();
     throw error;

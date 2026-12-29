@@ -66,8 +66,8 @@ creates the supervisor class; it does not alter existing artifact databases.
 
 On a standalone workerd host the R2 binding stores files in the host's local
 data directory. In a cluster the files live in the cluster bucket. The local
-host needs no Cloudflare account or credentials. Existing celld installations
-use the previous object store until [migration](workerd-migration.md).
+host needs no Cloudflare account or credentials. To retain files from a
+previous celld installation, [migrate its store](workerd-migration.md) first.
 Generated `ArtifactServer` isolates do not receive the bucket or transfer
 credentials.
 

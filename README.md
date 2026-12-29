@@ -44,9 +44,9 @@ A new host downloads and verifies workerd v1.20261225.1 on first use. Apps and
 data persist on your machine. The managed runtime supports Apple Silicon macOS
 and glibc Linux on arm64 or x64.
 
-Existing celld hosts keep using their current store. Follow the
-[offline migration guide](docs/workerd-migration.md) to switch to workerd and
-retain a rollback point.
+**Upgrading from celld?** Stop the previous host and follow the
+[offline migration guide](docs/workerd-migration.md) before starting this
+release. The host runs only workerd and refuses to open an unmigrated store.
 
 For a persistent installation and a background service:
 
@@ -217,9 +217,9 @@ bun run dev:cloudflare
 
 This starts the application under Wrangler at
 [localhost:4785](http://127.0.0.1:4785). For the packaged host, run
-`bun run build:package` and `bun run artifacts host`. To check legacy celld compatibility, use
-`bun run dev:celld` with celld on your `PATH`; see the
-[runtime setup](docs/cloudflare.md#optional-celld-compatibility).
+`bun run build:package` and `bun run artifacts host`. To develop against
+standalone workerd, use `bun run dev:workerd`. See the
+[self-hosting guide](docs/workerd-deployment.md).
 
 ```sh
 bun run typecheck
@@ -230,6 +230,6 @@ bun run test:cloudflare
 
 Browser tests require `bun x playwright install chromium`. Additional suites cover
 [MCP Apps and Herdr](docs/local-workspace.md#development-checks), standalone workerd
-(`bun run test:workerd`), legacy celld (`bun run test:celld`), and package installation
+(`bun run test:workerd`), and package installation
 (`bun run test:package`). `e2e/Dockerfile` is the Herdr integration-test environment.
 The root Dockerfile builds the self-hosted image.

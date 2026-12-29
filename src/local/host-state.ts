@@ -4,7 +4,7 @@ import { createReadStream, existsSync } from "node:fs";
 import { lstat, readFile, readdir, stat, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { PLUGIN_ROOT } from "../paths";
-import { artifactDataRoot } from "./celld-runtime";
+import { artifactDataRoot } from "./data-root";
 import type { CelldCell } from "./celld-reader";
 import { workerdNamespaces } from "./workerd-config";
 
@@ -40,7 +40,7 @@ export function lockHost(project: string) {
 }
 
 export async function hostConfig(paths: HostPaths, custom?: string, source = false) {
-  const file = resolve(custom ?? (paths.container ? "/app/wrangler.jsonc" : join(PLUGIN_ROOT, "dist/celld/wrangler.jsonc")));
+  const file = resolve(custom ?? (paths.container ? "/app/wrangler.jsonc" : join(PLUGIN_ROOT, "dist/host/wrangler.jsonc")));
   let raw: string;
   try { raw = await readFile(file, "utf8"); }
   catch (cause) {
@@ -124,7 +124,7 @@ export async function readReceipt(paths: HostPaths) {
   return item as { version: 1; source: string; digest: string; id: string; identity: Identity; custom: boolean; databases: string[] };
 }
 
-export async function selectRuntime(paths: HostPaths) {
+export async function requireWorkerdState(paths: HostPaths) {
   const legacy = existsSync(paths.store);
   if (existsSync(paths.selected)) {
     const selected = JSON.parse(await readFile(paths.selected, "utf8"));
@@ -134,7 +134,7 @@ export async function selectRuntime(paths: HostPaths) {
   }
   if (existsSync(paths.receipt)) {
     await readReceipt(paths);
-    return "workerd";
+    return;
   }
   if (existsSync(join(paths.legacy, "dev")) && !legacy) {
     throw new Error("Incomplete celld data directory. Restore the original store before starting.");
@@ -142,9 +142,8 @@ export async function selectRuntime(paths: HostPaths) {
   if (legacy) {
     if (existsSync(paths.data)) throw new Error("Both storage formats exist without a verified migration. Refusing to choose between them.");
     await storeStamp(paths.store);
-    return "celld";
+    throw new Error("Existing celld storage requires offline migration. Stop the previous release, back up the project and run artifacts host migrate with the same state directory.");
   }
-  return "workerd";
 }
 
 export async function checkClusterPrefix(bucket: string, identity: ReturnType<typeof storageIdentity>) {

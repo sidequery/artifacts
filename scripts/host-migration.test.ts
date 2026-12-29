@@ -5,15 +5,14 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { prepareCelldConfig } from "./prepare-celld";
+import { prepareHostConfig } from "./prepare-host";
 import { reservePort } from "../e2e/native-runtime";
-import { ensureCelldRuntime } from "../src/local/celld-runtime";
 import { ensureWorkerdRuntime } from "../src/local/workerd-runtime";
-import { hostPaths, selectRuntime, storeHash } from "../src/local/host-state";
+import { hostPaths, requireWorkerdState, storeHash } from "../src/local/host-state";
 
 const root = resolve(import.meta.dir, "..");
 
-test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real celld data, restarts workerd, and rolls back without overwriting either store", async () => {
+test.skipIf(process.env.WORKERD_INTEGRATION !== "1" || !process.env.CELLD_BIN)("the CLI migrates real celld data, restarts workerd, and rolls back without overwriting either store", async () => {
   const dir = await mkdtemp(join(tmpdir(), "artifacts-cutover-"));
   const project = join(dir, "server"), paths = hostPaths(project);
   const port = reservePort();
@@ -21,7 +20,6 @@ test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real cell
   const cache = join(root, ".artifacts/test-runtimes");
   const env = {
     ...process.env, TMPDIR: dir, HOME: dir, ARTIFACTS_DATA_HOME: dir,
-    ARTIFACTS_BUNDLED_CELLD: process.env.CELLD_BIN ?? await ensureCelldRuntime({dataRoot:cache}),
     ARTIFACTS_BUNDLED_WORKERD: process.env.WORKERD_BIN ?? await ensureWorkerdRuntime({dataRoot:cache}),
   };
   const cli = (...args: string[]) => [process.execPath, join(root, "src/cli.ts"), "host", ...args];
@@ -39,7 +37,7 @@ test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real cell
     try { expect(await child.exited).toBe(0); } finally { clearTimeout(timer); child = undefined; }
   };
   async function serve(run: (client: Client) => Promise<void>, legacy = false) {
-    const command = legacy ? [env.ARTIFACTS_BUNDLED_CELLD, "dev", project, "--port", String(port), "--host", "127.0.0.1", "--no-watch"] : cli("--port", String(port));
+    const command = legacy ? [process.env.CELLD_BIN!, "dev", project, "--port", String(port), "--host", "127.0.0.1", "--no-watch"] : cli("--port", String(port));
     const server = Bun.spawn(command, { cwd: project, env: { ...env, CELLD_ESBUILD: join(root, "node_modules/.bin/esbuild") },
       stdin: "ignore", stdout: "pipe", stderr: "inherit" });
     child = server;
@@ -70,10 +68,10 @@ test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real cell
   let uploaded: any;
   try {
     await mkdir(project);
-    expect(await selectRuntime(paths)).toBe("workerd");
+    await requireWorkerdState(paths);
     await cp(join(root,"dist/worker-app"),join(project,"dist/worker-app"),{recursive:true,filter:path => !path.endsWith(".map")});
     await cp(join(root,"dist/cloudflare/assets"),join(project,"dist/cloudflare/assets"),{recursive:true});
-    await prepareCelldConfig(join(root,"wrangler.jsonc"),join(project,"wrangler.jsonc"));
+    await prepareHostConfig(join(root,"wrangler.jsonc"),join(project,"wrangler.jsonc"));
     await serve(async c => {
       await tool(c, "artifact_write", {
         contents:'import {H1} from "sidequery/artifacts"; export default function App(){return <H1>Portable</H1>}',
@@ -95,12 +93,12 @@ test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real cell
       expect((await fetch(result.url,{method:"PUT",body:file})).status).toBe(201);
       uploaded = (await tool(c, "artifact_files", {request:{operation:"list"}})).result.files[0];
     }, true);
-    expect(await selectRuntime(paths)).toBe("celld");
+    expect(await action(false, "--port", String(port))).toContain("artifacts host migrate");
     const original = await storeHash(paths.store);
     expect(await action(true,"migrate","--check")).toMatchObject({migrated:false,counts:{facets:1,blobs:1}});
     expect(existsSync(paths.data)).toBe(false);
     expect(await action(true,"migrate")).toMatchObject({migrated:true,counts:{facets:1,blobs:1}});
-    expect(await selectRuntime(paths)).toBe("workerd");
+    await requireWorkerdState(paths);
     expect(await action(false,"migrate")).toContain("already exists");
     await serve(async c => {
       expect(await action(false,"rollback")).toContain("Cannot lock");
@@ -114,7 +112,7 @@ test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real cell
     await serve(async c => { expect(await counter(c,"GET")).toEqual([2,"retained"]); });
     expect(await storeHash(paths.store)).toBe(original);
     await rename(paths.data,paths.data+".missing");
-    await expect(selectRuntime(paths)).rejects.toThrow("partially restored");
+    await expect(requireWorkerdState(paths)).rejects.toThrow("partially restored");
     await rename(paths.data+".missing",paths.data);
     const backup = await readFile(paths.store);
     await writeFile(paths.store,Buffer.alloc(backup.length));
@@ -122,7 +120,7 @@ test.skipIf(process.env.WORKERD_INTEGRATION !== "1")("the CLI migrates real cell
     await writeFile(paths.store,backup);
     const reverted = await action(true,"rollback");
     expect(existsSync(join(reverted.retained,"artifacts-migration.json"))).toBe(true);
-    expect(await selectRuntime(paths)).toBe("celld");
-    await serve(async c => { expect(await counter(c,"GET")).toEqual([1,"retained"]); });
+    expect(await action(false, "--port", String(port))).toContain("artifacts host migrate");
+    await serve(async c => { expect(await counter(c,"GET")).toEqual([1,"retained"]); }, true);
   } finally { await stop(); await rm(dir,{recursive:true,force:true}); }
 }, 180000);

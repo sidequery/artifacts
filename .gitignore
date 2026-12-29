@@ -27,6 +27,7 @@ node_modules/
 .artifacts-import-*
 workerd.capnp
 /wrangler.celld.jsonc
+/wrangler.host.jsonc
 *.tgz
 
 # Compatibility: keep existing local Canvas files and state ignored.

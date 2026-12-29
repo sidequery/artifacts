@@ -2,7 +2,7 @@ import { definePlugin } from "@sidequery/artifacts/plugins";
 
 const VERSION = "fixture-v1";
 
-/** Published as source by cloudflare/runtime-plugins.test.ts and runtime-plugins-celld.test.ts. */
+/** Published as source by cloudflare/runtime-plugins.test.ts and runtime-plugins-workerd.test.ts. */
 export default definePlugin({
   name: "test-warehouse",
   description: "Runtime plugin test fixture",

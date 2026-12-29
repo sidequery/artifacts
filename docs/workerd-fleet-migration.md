@@ -1,7 +1,7 @@
 # Move a celld fleet to workerd
 
 Use this procedure for a bucket-backed Artifacts installation on celld 0.6.1.
-For a single-machine `celld dev` installation, use the [host guide](daemon.md).
+For a single-machine installation, use the [offline migration guide](workerd-migration.md).
 The two migration tools have different destinations. A workerd cluster does
 not import a standalone workerd data directory.
 
@@ -25,9 +25,12 @@ cluster contain sensitive data. Restrict bucket access accordingly.
    Supply a prebuilt Wrangler configuration for the new host with the same
    Worker name, object classes and resource identities. Include the production
    sign-in and access settings, static assets and modules. Keep the original
-   native operator URL and trusted app setting when applicable. Do not reuse
-   celld's generated internal service bindings or cron fanout. The new fleet
-   binds native apps through its private router.
+   native operator URL and trust policy when applicable. Rename the
+   controller and publisher settings to the
+   [`NATIVE_WORKERD_*` names](native-worker-fleet.md). The import converts
+   saved provider identities to `workerd-fleet`. Leave out the source's
+   internal service bindings and cron fanout. The new fleet binds native
+   apps through its private router.
 3. Provide an existing, private scratch directory with enough room for the
    stored recovery records and R2 bodies plus the decoded SQLite databases,
    indexes and temporary runtime. The command removes its own scratch tree
@@ -44,9 +47,10 @@ cluster contain sensitive data. Restrict bucket access accordingly.
 
 ## Inspect and import
 
-Set the locations on the migration machine. Supply `WORKERD_CLUSTER_KEY`
+Set the locations on the migration machine. `CELLD_BUCKET` identifies only
+the read-only migration source. Supply `WORKERD_CLUSTER_KEY`
 securely from the target deployment. The native fleet also needs
-`NATIVE_CELLD_FLEET_OPERATOR_TOKEN` at publication.
+`NATIVE_WORKERD_FLEET_OPERATOR_TOKEN` at publication.
 
 ```sh
 export CELLD_BUCKET=s3://example/artifacts-old
@@ -108,7 +112,7 @@ routing before reopening ingress. Activation can start scheduled work even
 while public traffic is blocked. Expect bucket latency on committed writes.
 
 For rollback, block ingress and stop every new node and publisher before
-restoring the original deployment with its original prefix. The old fleet
+restoring the previous release with its original configuration and prefix. The old fleet
 has no copy of changes made after import. Capture and reconcile new writes
 and external effects first. Never let two fleets run the same schedules
 concurrently.

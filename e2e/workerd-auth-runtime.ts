@@ -2,8 +2,8 @@ import { existsSync } from "node:fs";
 import { cp, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { prepareCelldConfig } from "../scripts/prepare-celld";
-import { nativeRuntime, startNativeRuntime, type RunningNative } from "./native-runtime";
+import { prepareHostConfig } from "../scripts/prepare-host";
+import { startNativeRuntime, type RunningNative } from "./native-runtime";
 
 const root = resolve(import.meta.dir, "..");
 const appDirectory = resolve(root, "dist/worker-app");
@@ -76,7 +76,7 @@ export async function startNativeAuthRuntime({ port, bindings }: RuntimeOptions)
     await cp(assetsDirectory, join(project, "dist/cloudflare/assets"), { recursive: true });
     await cp(migrationsDirectory, join(project, "cloudflare/migrations"), { recursive: true });
     const expectedMigrations = await writeMigrationWorker(project);
-    const config = await prepareCelldConfig(resolve(root, "wrangler.jsonc"), configPath);
+    const config = await prepareHostConfig(resolve(root, "wrangler.jsonc"), configPath);
     config.d1_databases = [{
       binding: "AUTH_DB",
       database_name: "artifact-auth",
@@ -95,7 +95,7 @@ export async function startNativeAuthRuntime({ port, bindings }: RuntimeOptions)
     const migrationResponse = await fetch(origin, { method: "POST" });
     const migrationResult = await migrationResponse.json() as { applied?: unknown };
     if (!migrationResponse.ok || JSON.stringify(migrationResult.applied) !== JSON.stringify(expectedMigrations)) {
-      throw new Error(`${nativeRuntime} D1 migration bootstrap failed (${migrationResponse.status}): ${JSON.stringify(migrationResult)}\n${runtime.logs()}`);
+      throw new Error(`workerd D1 migration bootstrap failed (${migrationResponse.status}): ${JSON.stringify(migrationResult)}\n${runtime.logs()}`);
     }
     await runtime?.stop();
     runtime = undefined;

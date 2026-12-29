@@ -215,7 +215,6 @@ async function compileSlot(): Promise<(() => void) | null> {
   if (pendingCompilations >= 8) return null;
   pendingCompilations++;
   const ticket = nextCompilation++;
-  // celld 0.4.1 attributes native timers to the request driving a continuation.
   // Wait on this request's own timer instead of another request's promise, so
   // disconnecting a preview cannot cancel the next build's esbuild operations.
   while (ticket !== activeCompilation) await new Promise(resolve => setTimeout(resolve, 5));
@@ -270,8 +269,7 @@ async function compileServer(source: string, project: ArtifactProject) {
   const diagnostics = typecheckArtifactServerSource(source, project);
   if (diagnostics.length) return { ok: false, diagnostics };
   try {
-    // celld 0.4.1 requires a default Worker export even when only the named
-    // Durable Object class is used. Keep that packaging detail out of user code.
+    // Keep the default Worker export out of user code.
     const result = await createWorker({ files: {
       ...project.lock, ...project.files,
       [serverPath]: source,

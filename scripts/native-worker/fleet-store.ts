@@ -1,5 +1,4 @@
 import {
-  CopyObjectCommand,
   GetObjectCommand,
   HeadObjectCommand,
   ListObjectsV2Command,
@@ -9,7 +8,7 @@ import {
 
 export type StoredObject = { body: Uint8Array; etag: string };
 
-/** Bucket-relative keys use the same prefix as the celld nodes. */
+/** Bucket-relative keys share the configured S3 prefix. */
 export class FleetStore {
   readonly bucket: string;
   readonly prefix: string;
@@ -121,26 +120,5 @@ export class FleetStore {
         throw new Error("Invalid fleet bucket pagination");
     } while (continuation);
     return keys;
-  }
-  async copyImmutable(source: string, target: string) {
-    try {
-      await this.client.send(
-        new HeadObjectCommand({ Bucket: this.bucket, Key: this.key(target) }),
-      );
-      return;
-    } catch (error) {
-      if (
-        (error as { $metadata?: { httpStatusCode?: number } }).$metadata
-          ?.httpStatusCode !== 404
-      )
-        throw error;
-    }
-    await this.client.send(
-      new CopyObjectCommand({
-        Bucket: this.bucket,
-        Key: this.key(target),
-        CopySource: `${this.bucket}/${this.key(source).split("/").map(encodeURIComponent).join("/")}`,
-      }),
-    );
   }
 }

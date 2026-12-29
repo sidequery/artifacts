@@ -2,7 +2,7 @@
 
 Add a TypeScript backend when your React app needs to store data, call an external
 API with a secret, or handle HTTP requests. Backends run with the full Artifacts
-application on Cloudflare, workerd or legacy celld, including `artifacts host`.
+application on Cloudflare or workerd, including `artifacts host`.
 The file-based `artifacts web` preview does not execute backends.
 
 Ask your coding agent to read `artifact_guide` and create an app with a server,

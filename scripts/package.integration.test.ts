@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
 const root = join(import.meta.dir, "..");
-const nativeIntegration = process.env.WORKERD_PACKAGE_INTEGRATION === "1" || process.env.CELLD_PACKAGE_INTEGRATION === "1";
+const nativeIntegration = process.env.WORKERD_PACKAGE_INTEGRATION === "1";
 
 async function execute(command: string[], cwd: string, env: Record<string, string | undefined>) {
   const child = Bun.spawn(command, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
@@ -119,7 +119,6 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
     BUN_INSTALL_CACHE_DIR: join(temporary, "bun-cache"),
     ARTIFACTS_DATA_HOME: join(temporary, "artifact-data"),
     ARTIFACTS_BUNDLED_WORKERD: process.env.WORKERD_BIN,
-    ARTIFACTS_BUNDLED_CELLD: process.env.CELLD_BIN,
     HERDR_PLUGIN_STATE_DIR: join(temporary, "herdr-state"),
   };
   let gallery: ReturnType<typeof Bun.spawn> | undefined;
@@ -134,13 +133,13 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
       ], root, isolatedEnv);
     }
     const listing = await run(["tar", "-tzf", archive], root, isolatedEnv);
-    expect(listing.stdout).toContain("package/dist/celld/wrangler.jsonc");
+    expect(listing.stdout).toContain("package/dist/host/wrangler.jsonc");
     expect(listing.stdout).toContain("package/dist/worker-app/worker.js");
     expect(listing.stdout).toContain("package/dist/cloudflare/assets/index.html");
     expect(listing.stdout).toContain("package/docs/daemon.md");
     expect(listing.stdout).toContain("package/docs/releasing.md");
     expect(listing.stdout).toContain("package/src/cli.ts");
-    for (const name of ["managed-runtime", "workerd-runtime", "workerd-config", "celld-runtime"]) {
+    for (const name of ["managed-runtime", "workerd-runtime", "workerd-config", "data-root"]) {
       expect(listing.stdout).toContain(`package/src/local/${name}.ts`);
     }
     expect(listing.stdout).not.toMatch(/\.test\.[cm]?[jt]sx?$/m);
@@ -318,7 +317,7 @@ try {
           artifact, "server", "--port", String(reservePort()), "--state-dir", stateDir,
         ], consumer, isolatedEnv);
         expect(locked.code).not.toBe(0);
-        expect(locked.stderr).toContain("already using");
+        expect(locked.stderr).toContain(`Cannot lock ${stateDir}`);
         const incremented = JSON.parse((await run([
           process.execPath, "run", httpSmoke, first.url, "write",
         ], clientDirectory, isolatedEnv)).stdout);

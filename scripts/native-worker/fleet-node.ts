@@ -277,9 +277,9 @@ export class WorkerdFleetNode {
   private async activateHost(digest: string) {
     const project = join(this.root, "releases", digest);
     const config = await materializeHost(this.options.store, digest, project);
-    if (config.vars?.NATIVE_CELLD_FLEET_OPERATOR_TOKEN !== this.options.token)
+    if (config.vars?.NATIVE_WORKERD_FLEET_OPERATOR_TOKEN !== this.options.token)
       throw new Error("Publication and node operator credentials differ");
-    const endpoint = config.vars.NATIVE_CELLD_FLEET_OPERATOR_URL;
+    const endpoint = config.vars.NATIVE_WORKERD_FLEET_OPERATOR_URL;
     const operator = endpoint ? new URL(endpoint) : undefined;
     if (operator && (operator.username || operator.password || operator.hash || operator.search ||
         !(operator.protocol === "https:" || operator.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(operator.hostname))))
@@ -329,7 +329,7 @@ export async function runFleetNode(token: string) {
   const node = new WorkerdFleetNode({
     store: new FleetStore(client, bucket), bucket, token,
     root: process.env.WORKERD_NODE_ROOT ?? "/state", binary: process.env.WORKERD_BIN,
-    host: process.env.WORKERD_HTTP_HOST ?? "127.0.0.1", port: Number(process.env.NATIVE_CELLD_FLEET_NODE_PORT ?? 4786),
+    host: process.env.WORKERD_HTTP_HOST ?? "127.0.0.1", port: Number(process.env.NATIVE_WORKERD_FLEET_NODE_PORT ?? 4786),
     clusterAddress: process.env.WORKERD_CLUSTER_ADDR ?? "", adminPort: Number(process.env.WORKERD_ADMIN_PORT ?? 4793),
     appPortBase: Number(process.env.WORKERD_APP_PORT_BASE ?? 7100),
     onExit: () => void stop(1),

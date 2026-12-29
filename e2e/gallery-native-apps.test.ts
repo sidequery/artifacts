@@ -419,7 +419,7 @@ test("a newly configured fleet provider enables Worker creation without reloadin
     const path = new URL(request.url).pathname;
     if (path === "/gallery.js") return new Response(js, { headers: { "content-type": "text/javascript" } });
     if (path === "/api/session") return Response.json({});
-    if (path === "/api/gallery") return Response.json({ workspace: "default", artifacts: [], workerApps: [], nativeAppProviders: configured ? ["celld-fleet"] : [], capabilities: { nativeApps: true, subscriptions: true, subscriptionTransport: "events" } });
+    if (path === "/api/gallery") return Response.json({ workspace: "default", artifacts: [], workerApps: [], nativeAppProviders: configured ? ["workerd-fleet"] : [], capabilities: { nativeApps: true, subscriptions: true, subscriptionTransport: "events" } });
     if (path === "/api/gallery/events") return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode("data: ready\n\n")); } }), { headers: { "content-type": "text/event-stream" } });
     return new Response(galleryHtml(), { headers: { "content-type": "text/html" } });
   } });

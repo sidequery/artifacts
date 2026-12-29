@@ -66,14 +66,13 @@ The user enables it explicitly through the [daemon commands](daemon.md).
 ## Managed runtime upgrades
 
 The current workerd pin is `v1.20261225.1` in `src/local/workerd-runtime.ts`.
-Preserve the celld 0.6.1 pin in `src/local/celld-runtime.ts` for existing
-stores and rollback. For an upgrade, obtain the archive SHA-256 values from
+For an upgrade, obtain the archive SHA-256 values from
 the upstream release, verify each platform archive,
 and compute the decompressed executable hashes before updating the manifest.
 Do not select `latest` dynamically. The cache is keyed by runtime, version, and target.
 Keep persistent data separate from executable versions.
 
-Run `bun run test:workerd`, `bun run test:celld`, and the installed native
+Run `bun run test:workerd` and the installed native
 package check before changing the pin. Exercise the [migration and rollback
 path](workerd-migration.md) against disposable data. Include cold start,
 stored SQL/KV across restart, OAuth compatibility and daemon lifecycle on
@@ -83,14 +82,14 @@ for a Better Auth deployment.
 
 The managed host supports Apple Silicon macOS and glibc Linux arm64/x64.
 File-based CLI commands, stdio MCP and the local file gallery do not download
-either runtime.
+workerd.
 
 ## Standalone executables
 
 `bun run build:executable` builds a native `dist/binaries/artifacts-PLATFORM-ARCH`
 executable and SHA-256 file on the current supported machine. It embeds the Bun
-runtime, the prepared package, locked production dependencies, workerd, celld,
-and native esbuild. Users need no separate Bun, Node, dependency install, or source checkout.
+runtime, the prepared package, locked production dependencies and workerd.
+Users need no separate Bun, Node, dependency install, or source checkout.
 The executable extracts a versioned runtime tree under the Artifacts data directory;
 saved artifacts and server state are separate from that tree.
 

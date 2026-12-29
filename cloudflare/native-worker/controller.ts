@@ -6,28 +6,26 @@ import { artifactApiResponse } from "../artifact-api";
 import { appScope, parseManifest, planResources, type AppManifest, type ResourceLedger } from "./manifest";
 import { CloudflareNativeProvider, type CloudflareProviderState } from "./cloudflare";
 import type { NativeDeployment, NativeRevision, ProviderResult } from "./types";
-import { fleetBinding, fleetScheduleBinding } from "./fleet-contract";
 
 export type NativeEnvironment = {
   NATIVE_CF_ACCOUNT_ID?: string; NATIVE_CF_API_TOKEN?: string;
-  NATIVE_CELLD_OPERATOR_URL?: string; NATIVE_CELLD_OPERATOR_TOKEN?: string; NATIVE_CELLD_TRUSTED_APPS?: string;
-  NATIVE_CELLD_FLEET_OPERATOR_URL?: string; NATIVE_CELLD_FLEET_OPERATOR_TOKEN?: string;
-  /** Private node service on workerd. celld provides a separate binding for each app. */
+  NATIVE_WORKERD_OPERATOR_URL?: string; NATIVE_WORKERD_OPERATOR_TOKEN?: string; NATIVE_WORKERD_TRUSTED_APPS?: string;
+  NATIVE_WORKERD_FLEET_OPERATOR_URL?: string; NATIVE_WORKERD_FLEET_OPERATOR_TOKEN?: string;
+  /** Private service binding to the node's workerd fleet router. */
   ARTIFACTS_NATIVE_ROUTER?: Fetcher;
-  [binding: `ARTIFACTS_APP_${string}`]: Fetcher | undefined;
 };
 type Selection = { owner: string; workspace: string; name: string };
 type Draft = { source: string; manifest: AppManifest; project: ArtifactProject };
 type ProviderState = CloudflareProviderState & { operatorOrigin?: string };
-type Row = Selection & { id: string; provider: "cloudflare" | "celld-local" | "celld-fleet"; desired: string | null; active: string | null;
+type Row = Selection & { id: string; provider: "cloudflare" | "workerd-local" | "workerd-fleet"; desired: string | null; active: string | null;
   status: string; stage: string; resources: string; provider_state: string; secrets: string; endpoint: string | null;
   draft: string; operation: string; attempts: number; error: string | null; updated_at: string };
 const bytes = (value: string) => new TextEncoder().encode(value).byteLength;
 
 export function nativeProviders(env: NativeEnvironment) {
   return [env.NATIVE_CF_ACCOUNT_ID && env.NATIVE_CF_API_TOKEN ? "cloudflare" : null,
-    env.NATIVE_CELLD_FLEET_OPERATOR_URL && env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN && env.NATIVE_CELLD_TRUSTED_APPS === "true" ? "celld-fleet" : null,
-    env.NATIVE_CELLD_OPERATOR_URL && env.NATIVE_CELLD_OPERATOR_TOKEN && env.NATIVE_CELLD_TRUSTED_APPS === "true" ? "celld-local" : null].filter((value): value is Row["provider"] => value !== null);
+    env.ARTIFACTS_NATIVE_ROUTER && env.NATIVE_WORKERD_FLEET_OPERATOR_URL && env.NATIVE_WORKERD_FLEET_OPERATOR_TOKEN && env.NATIVE_WORKERD_TRUSTED_APPS === "true" ? "workerd-fleet" : null,
+    env.NATIVE_WORKERD_OPERATOR_URL && env.NATIVE_WORKERD_OPERATOR_TOKEN && env.NATIVE_WORKERD_TRUSTED_APPS === "true" ? "workerd-local" : null].filter((value): value is Row["provider"] => value !== null);
 }
 function selection(input: Selection): Selection {
   for (const key of ["owner", "workspace", "name"] as const) {
@@ -53,8 +51,12 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
       unique(owner,workspace,name))`);
     this.sql.exec(`create table if not exists native_revisions (
       app text not null, id text not null, snapshot text not null, created_at text not null, primary key(app,id))`);
-    this.sql.exec(`create table if not exists native_cron_runs (
-      app text not null, cron text not null, scheduled_time integer not null, primary key(app,cron,scheduled_time))`);
+    // Imported controller rows retain their original app IDs, resource ledgers,
+    // endpoints and operator origins. Only the provider labels have changed.
+    this.sql.exec(`update native_apps set provider = case provider
+      when 'celld-local' then 'workerd-local'
+      when 'celld-fleet' then 'workerd-fleet' end
+      where provider in ('celld-local','celld-fleet')`);
     // A restarted controller resumes persisted intent. Alarms never create a new logical deployment.
     ctx.blockConcurrencyWhile(async () => {
       if (this.sql.exec("select id from native_apps where status='deploying'").toArray().length) await ctx.storage.setAlarm(Date.now() + 1000);
@@ -122,7 +124,7 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
       this.sql.exec("insert into native_apps(id,owner,workspace,name,provider,status,stage,provider_state,draft,operation,updated_at) values(?,?,?,?,?,'draft','draft',?,?,?,?)",
         id, input.owner, input.workspace, input.name, provider,
         JSON.stringify({ ids: {}, migrations: {}, gatewayToken: Array.from(randomBytes(32), byte => byte.toString(16).padStart(2, "0")).join(""),
-          ...(provider === "cloudflare" ? { accountId: this.env.NATIVE_CF_ACCOUNT_ID } : { operatorOrigin: this.operatorUrl(provider === "celld-fleet").href }),
+          ...(provider === "cloudflare" ? { accountId: this.env.NATIVE_CF_ACCOUNT_ID } : { operatorOrigin: this.operatorUrl(provider === "workerd-fleet").href }),
         } satisfies ProviderState),
         JSON.stringify({ source: input.source, manifest, project: emptyProject() }), crypto.randomUUID(), new Date().toISOString());
       row = this.row(input);
@@ -218,28 +220,28 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
         result = await new CloudflareNativeProvider(this.env).reconcile(deployment, state, async (stage, providerState) => {
           this.sql.exec("update native_apps set stage=?,provider_state=?,updated_at=? where id=?", stage, JSON.stringify(providerState), new Date().toISOString(), id);
         });
-      } else if (row.provider === "celld-fleet") {
-        const endpoint = this.operatorUrl(true);
-        if (state.operatorOrigin !== endpoint.href) throw new Error("App fleet operator changed; restore its configured operator before reconciling");
+      } else if (row.provider === "workerd-fleet") {
+        this.operatorUrl(true, state);
         this.sql.exec("update native_apps set stage='fleet-publication' where id=?", id);
-        const request = new Request(this.env.ARTIFACTS_NATIVE_ROUTER ? "http://native-router.invalid/deploy" : new URL("deploy", endpoint), { method: "POST", headers: { Authorization: `Bearer ${this.env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(deployment), signal: AbortSignal.timeout(120_000), redirect: "manual" });
-        const response = this.env.ARTIFACTS_NATIVE_ROUTER
-          ? await this.env.ARTIFACTS_NATIVE_ROUTER.fetch(request)
-          : await fetch(request);
-        if (!response.ok) throw new Error(`celld fleet publication failed (${response.status})`);
+        const router = this.env.ARTIFACTS_NATIVE_ROUTER;
+        if (!router) throw new Error("Native fleet router is unavailable");
+        const response = await router.fetch("http://native-router.invalid/deploy", {
+          method: "POST", headers: { Authorization: `Bearer ${this.env.NATIVE_WORKERD_FLEET_OPERATOR_TOKEN}`, "Content-Type": "application/json" },
+          body: JSON.stringify(deployment), signal: AbortSignal.timeout(120_000), redirect: "manual",
+        });
+        if (!response.ok) throw new Error(`workerd fleet publication failed (${response.status})`);
         result = await response.json() as ProviderResult;
-        if (result.revision !== revision.id) throw new Error("celld fleet operator returned an invalid revision");
+        if (result.revision !== revision.id) throw new Error("workerd fleet operator returned an invalid revision");
         // Native service bindings carry requests; no provider URL is trusted.
         result.endpoint = `https://native-app.internal/${id}/`;
       } else {
-        const endpoint = this.operatorUrl();
-        if (state.operatorOrigin !== endpoint.origin && state.operatorOrigin !== endpoint.href) throw new Error("App operator origin changed; restore its configured operator before reconciling");
+        const endpoint = this.operatorUrl(false, state);
         this.sql.exec("update native_apps set stage='operator-reconcile' where id=?", id);
-        const response = await fetch(new URL("deploy", endpoint), { method: "POST", headers: { Authorization: `Bearer ${this.env.NATIVE_CELLD_OPERATOR_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(deployment), signal: AbortSignal.timeout(120_000), redirect: "manual" });
-        if (!response.ok) throw new Error(`celld operator deployment failed (${response.status})`);
+        const response = await fetch(new URL("deploy", endpoint), { method: "POST", headers: { Authorization: `Bearer ${this.env.NATIVE_WORKERD_OPERATOR_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(deployment), signal: AbortSignal.timeout(120_000), redirect: "manual" });
+        if (!response.ok) throw new Error(`workerd operator deployment failed (${response.status})`);
         result = await response.json() as ProviderResult;
         // Use the configured trusted operator origin, never an arbitrary returned URL.
-        if (result.revision !== revision.id || new URL(result.endpoint).origin !== endpoint.origin) throw new Error("celld operator returned an invalid deployment result");
+        if (result.revision !== revision.id || new URL(result.endpoint).origin !== endpoint.origin) throw new Error("workerd operator returned an invalid deployment result");
         result.endpoint = new URL(`apps/${id}/`, endpoint).href;
       }
       this.sql.exec("update native_apps set active=?,endpoint=?,status='active',stage='active',error=null,updated_at=? where id=?", result.revision, result.endpoint, new Date().toISOString(), id);
@@ -250,33 +252,16 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
       return { ok: false, ...this.summary(this.byId(id)) };
     }
   }
-  private operatorUrl(fleet = false) {
-    if (!nativeProviders(this.env).includes(fleet ? "celld-fleet" : "celld-local")) throw new Error("Trusted celld native provider is not configured");
-    const endpoint = new URL(fleet ? this.env.NATIVE_CELLD_FLEET_OPERATOR_URL! : this.env.NATIVE_CELLD_OPERATOR_URL!);
+  private operatorUrl(fleet: boolean, state?: ProviderState) {
+    if (!nativeProviders(this.env).includes(fleet ? "workerd-fleet" : "workerd-local")) throw new Error("Trusted workerd native provider is not configured");
+    const endpoint = new URL(fleet ? this.env.NATIVE_WORKERD_FLEET_OPERATOR_URL! : this.env.NATIVE_WORKERD_OPERATOR_URL!);
     const validPath = endpoint.pathname === "/" || fleet && /^\/[a-z0-9/-]+\/$/.test(endpoint.pathname);
     const loopbackHttp = endpoint.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(endpoint.hostname);
     if (endpoint.username || endpoint.password || endpoint.search || endpoint.hash || !validPath || !(endpoint.protocol === "https:" || loopbackHttp)) throw new Error("Operator URL must be HTTPS or loopback HTTP, without credentials or a query");
-    return endpoint;
-  }
-  async fireCron(event: { cron: string; scheduledTime: number }) {
-    if (typeof event.cron !== "string" || !Number.isSafeInteger(event.scheduledTime)) throw new Error("Invalid cron event");
-    let failed = false;
-    const apps = this.sql.exec<Row>("select * from native_apps where provider='celld-fleet' and status='active' and active is not null").toArray();
-    for (const app of apps) {
-      if (!this.revision(app.id, app.active!).manifest.triggers.crons.includes(event.cron)) continue;
-      await this.serial(app.id, async () => {
-        if (this.sql.exec("select 1 from native_cron_runs where app=? and cron=? and scheduled_time=?", app.id, event.cron, event.scheduledTime).toArray().length) return;
-        const scheduler = this.env[fleetScheduleBinding(app.id)] as unknown as { runScheduled(event: { cron: string; scheduledTime: number }): Promise<{ outcome: string; noRetry: boolean }> } | undefined;
-        try {
-          if (!scheduler) throw new Error("Fleet app scheduler unavailable");
-          const result = await scheduler.runScheduled(event);
-          if (result.outcome !== "ok" && !result.noRetry) { failed = true; return; }
-          this.sql.exec("insert or ignore into native_cron_runs values(?,?,?)", app.id, event.cron, event.scheduledTime);
-          this.sql.exec("delete from native_cron_runs where app=? and scheduled_time<?", app.id, event.scheduledTime - 7 * 86_400_000);
-        } catch { failed = true; }
-      });
+    if (state && state.operatorOrigin !== endpoint.href && (fleet || state.operatorOrigin !== endpoint.origin)) {
+      throw new Error("App operator changed. Restore its configured operator before reconciling.");
     }
-    return { failed };
+    return endpoint;
   }
   async alarm() {
     const rows = this.sql.exec<Row>("select * from native_apps where status='deploying' or (status='recovery-required' and attempts<3)").toArray();
@@ -297,24 +282,30 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
     if (row.status !== "active" || !row.endpoint) return new Response("App deployment requires reconciliation", { status: 503 });
     const headers = new Headers(request.headers);
     for (const key of ["x-artifacts-app-selection", "x-artifacts-gateway-token", "x-artifacts-target-url", "authorization", "cookie", "cf-access-jwt-assertion", "cf-access-client-id", "cf-access-client-secret"]) headers.delete(key);
-    const target = new URL(request.url), endpoint = new URL(row.endpoint);
-    endpoint.pathname = endpoint.pathname.replace(/\/$/, "") + target.pathname;
-    endpoint.search = target.search;
+    // An imported app must not be sent to an unconfigured or replaced
+    // operator while its new deployment is being brought online.
+    const state = JSON.parse(row.provider_state) as ProviderState;
+    let operator: URL | undefined;
+    if (row.provider !== "cloudflare") {
+      try { operator = this.operatorUrl(row.provider === "workerd-fleet", state); }
+      catch { return new Response("Native provider is unavailable", { status: 503 }); }
+    }
     let response: Response;
-    if (row.provider === "celld-fleet") {
+    if (row.provider === "workerd-fleet") {
       const router = this.env.ARTIFACTS_NATIVE_ROUTER;
-      const worker = router ?? this.env[fleetBinding(row.id)];
-      if (!worker) return new Response("Fleet app deployment is not available on this node yet", { status: 503 });
-      if (router) {
-        headers.set("authorization", `Bearer ${this.env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN}`);
-        headers.set("x-artifacts-target-url", request.url);
-        headers.set("x-artifacts-fleet-revision", row.active!);
-      }
-      response = await worker.fetch(new Request(router ? `http://native-router.invalid/apps/${row.id}` : request.url, { method: request.method, headers, body: request.body, redirect: "manual" }));
-    } else {
+      if (!router) return new Response("Fleet app deployment is not available on this node yet", { status: 503 });
+      headers.set("authorization", `Bearer ${this.env.NATIVE_WORKERD_FLEET_OPERATOR_TOKEN}`);
       headers.set("x-artifacts-target-url", request.url);
-      if (row.provider === "cloudflare") headers.set("x-artifacts-gateway-token", (JSON.parse(row.provider_state) as CloudflareProviderState).gatewayToken);
-      else headers.set("authorization", `Bearer ${this.env.NATIVE_CELLD_OPERATOR_TOKEN}`);
+      headers.set("x-artifacts-fleet-revision", row.active!);
+      response = await router.fetch(`http://native-router.invalid/apps/${row.id}`, { method: request.method, headers, body: request.body, redirect: "manual" });
+    } else {
+      const target = new URL(request.url);
+      const endpoint = operator ? new URL(`apps/${row.id}/`, operator) : new URL(row.endpoint);
+      endpoint.pathname = endpoint.pathname.replace(/\/$/, "") + target.pathname;
+      endpoint.search = target.search;
+      headers.set("x-artifacts-target-url", request.url);
+      if (row.provider === "cloudflare") headers.set("x-artifacts-gateway-token", state.gatewayToken);
+      else headers.set("authorization", `Bearer ${this.env.NATIVE_WORKERD_OPERATOR_TOKEN}`);
       response = await fetch(endpoint, { method: request.method, headers, body: request.body, redirect: "manual" });
     }
     if (response.status === 101) {

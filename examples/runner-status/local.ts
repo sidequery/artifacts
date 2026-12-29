@@ -2,8 +2,8 @@ import { chmod, cp, mkdir, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { randomBytes } from "node:crypto";
 import { Database } from "bun:sqlite";
-import { artifactDataRoot, ensureCelldRuntime } from "../../src/local/celld-runtime";
-import { prepareCelldConfig } from "../../scripts/prepare-celld";
+import { hostPaths, requireWorkerdState } from "../../src/local/host-state";
+import { prepareHostConfig } from "../../scripts/prepare-host";
 import { readConfig } from "./collector";
 
 const root = resolve(import.meta.dir, "../..");
@@ -51,6 +51,7 @@ export async function main() {
   // Fail before builds or state changes if another application owns this port.
   const listener = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
   listener.stop(true);
+  await requireWorkerdState(hostPaths(directory));
   let githubToken = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
   if (!githubToken) {
     if (!Bun.which("gh")) throw new Error("Set GITHUB_TOKEN or sign in with gh auth login");
@@ -58,7 +59,6 @@ export async function main() {
     githubToken = (await new Response(auth.stdout).text()).trim();
     if (await auth.exited !== 0 || !githubToken) throw new Error("Set GITHUB_TOKEN or sign in with gh auth login");
   }
-  const binary = process.env.CELLD_BIN ?? await ensureCelldRuntime({ dataRoot: artifactDataRoot(), notify: console.log });
   await mkdir(directory, { recursive: true, mode: 0o700 });
   await chmod(directory, 0o700);
   // Like artifacts server, hold a process-owned lock across builds and execution.
@@ -99,7 +99,7 @@ export async function main() {
     await run(["bun", "run", "build:cloudflare-compiler"]);
     await run(["bun", "x", "wrangler", "deploy", "--dry-run", "--config", buildConfig, "--outdir", output]);
     await cp(base.assets.directory, join(directory, "assets"), { recursive: true });
-    const runtime = await prepareCelldConfig(buildConfig, runtimeConfig, { main: "worker/local.worker.js", assets: "assets" });
+    const runtime = await prepareHostConfig(buildConfig, runtimeConfig, { main: "worker/local.worker.js", assets: "assets" });
     runtime.vars = {
       ...(runtime.vars as Record<string, unknown>),
       RUNNER_ORG: config.org, RUNNER_REPOS: config.repos.join(","), RUNNER_NAME_PREFIX: config.runnerPrefix,
@@ -109,8 +109,8 @@ export async function main() {
     await chmod(runtimeConfig, 0o600);
     await writeFile(runtimeConfig, JSON.stringify(runtime), { mode: 0o600 });
     if (stopping) throw new Error("Startup interrupted");
-    child = Bun.spawn([binary, "dev", runtimeConfig, "--host", "127.0.0.1", "--port", String(port), "--no-watch"], {
-      cwd: directory, env: { ...environment, CELLD_ESBUILD: join(root, "node_modules/.bin/esbuild") },
+    child = Bun.spawn([process.execPath, join(root, "src/cli.ts"), "host", "--config", runtimeConfig, "--state-dir", directory, "--port", String(port)], {
+      cwd: directory, env: environment,
       stdout: "inherit", stderr: "inherit",
     });
     const origin = `http://127.0.0.1:${port}`;
@@ -124,11 +124,11 @@ export async function main() {
       } catch {}
       await Bun.sleep(100);
     }
-    if (!ready) throw new Error("celld failed to become ready");
+    if (!ready) throw new Error("workerd failed to become ready");
     const url = await seed(origin);
     console.log(`Runner status: ${url}\nMonitoring ${config.org}: ${config.repos.join(", ")}\nState: ${directory}\nPress Ctrl-C to stop.`);
     const code = await child.exited;
-    if (code !== 0 && !stopping) throw new Error(`celld exited (${code})`);
+    if (code !== 0 && !stopping) throw new Error(`workerd exited (${code})`);
   } finally {
     stop();
     if (child) await child.exited;

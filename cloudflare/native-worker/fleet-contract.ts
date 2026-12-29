@@ -1,10 +1,5 @@
+// Read-only deployment metadata for importing a stopped celld fleet.
 export const FLEET_REGISTRY_VAR = "ARTIFACTS_NATIVE_FLEET_REGISTRY";
-export const FLEET_PUBLICATION_VAR = "ARTIFACTS_NATIVE_FLEET_PUBLICATION";
-export const FLEET_SCHEDULER_EXPORT = "ArtifactsNativeScheduler";
-export const fleetBinding = (app: string) =>
-  `ARTIFACTS_APP_${app.replaceAll("-", "")}` as const;
-export const fleetScheduleBinding = (app: string) =>
-  `${fleetBinding(app)}_SCHEDULE` as const;
 
 export type FleetPointer = {
   script_name: string;

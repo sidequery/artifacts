@@ -8,16 +8,11 @@ import {
   ListBucketsCommand,
   S3Client,
 } from "@aws-sdk/client-s3";
-import { CelldFleetOperator, fleetHostConfig } from "./fleet";
+import { WorkerdFleetOperator } from "./fleet";
 import { FleetStore } from "./fleet-store";
 import { currentPublication, materializeHost, publicationId, retainFleetRelease, validateFleetReceipt, WorkerdFleetPublisher } from "./fleet-workerd";
 import { stopFleetOrphans, WorkerdFleetNode } from "./fleet-node";
-import {
-  fleetBinding,
-  readFleetRegistry,
-  type FleetPointer,
-} from "../../cloudflare/native-worker/fleet-contract";
-import { prepareCelldConfig } from "../prepare-celld";
+import { prepareHostConfig } from "../prepare-host";
 
 test("fleet startup refuses incomplete, incompatible and truncated migration receipts", () => {
   const verified = { version: 1, state: "verified", worker: "canvas", fleet: true, apps: 0,
@@ -28,7 +23,7 @@ test("fleet startup refuses incomplete, incompatible and truncated migration rec
 });
 
 test("fleet operator authenticates requests before parsing deployments", async () => {
-  const operator = new CelldFleetOperator({
+  const operator = new WorkerdFleetOperator({
     bucket: "s3://fixture",
     config: "/unused",
     token: "fleet-fixture-token-with-32-characters",
@@ -43,62 +38,6 @@ test("fleet operator authenticates requests before parsing deployments", async (
       )
     ).status,
   ).toBe(401);
-});
-
-test("fleet configuration keeps host bindings and rejects conflicting app identities", () => {
-  const app = "11111111-1111-4111-8111-111111111111";
-  const script = `art-app-${app.replaceAll("-", "")}`;
-  const registry = readFleetRegistry({
-    schema_version: 1,
-    apps: [
-      {
-        app,
-        revision: "a".repeat(64),
-        pointer: {
-          script_name: script,
-          version: "b".repeat(16),
-          prefix: `deploy/${script}/${"b".repeat(16)}`,
-          rollout: { percent: 100 },
-        },
-        crons: ["0 * * * *"],
-        queues: [],
-      },
-    ],
-  });
-  const config = fleetHostConfig(
-    {
-      name: "canvas",
-      main: "worker.js",
-      services: [{ binding: "EXISTING", service: "existing" }],
-      vars: { HOST_ONLY: "host" },
-    },
-    registry,
-    "publication",
-  );
-  expect(config.services?.map((item) => item.binding)).toEqual([
-    "EXISTING",
-    fleetBinding(app),
-    `${fleetBinding(app)}_SCHEDULE`,
-  ]);
-  expect(config.triggers?.crons).toEqual(["0 * * * *"]);
-  expect(config.vars?.HOST_ONLY).toBe("host");
-  expect(() =>
-    fleetHostConfig(
-      {
-        name: "canvas",
-        main: "worker.js",
-        services: [{ binding: fleetBinding(app), service: "forged" }],
-      },
-      registry,
-      "publication",
-    ),
-  ).toThrow("conflicts");
-  expect(() =>
-    readFleetRegistry({
-      ...registry,
-      apps: [...registry.apps, registry.apps[0]],
-    }),
-  ).toThrow("Invalid native fleet app");
 });
 
 function reservePort() {
@@ -130,13 +69,12 @@ function reserveAppPorts(index: number) {
   throw new Error("No free private app port pair");
 }
 
-const runtime = process.env.NATIVE_FLEET_RUNTIME === "workerd" ? "workerd" : "celld";
-const workerd = runtime === "workerd";
 test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
-  `native apps run on two ${runtime} fleet nodes while host, storage, queues, secrets and revisions survive updates`,
+  "native apps run on two workerd fleet nodes while host, storage, queues, secrets and revisions survive updates",
   async () => {
+    const binary = process.env.WORKERD_BIN;
+    if (!binary) throw new Error("Set WORKERD_BIN");
     const directory = await mkdtemp(join(tmpdir(), "artifacts-native-fleet-"));
-    const binary = workerd ? process.env.WORKERD_BIN! : process.env.CELLD_BIN!;
     const endpoint =
       process.env.FLEET_TEST_S3_ENDPOINT ?? "http://127.0.0.1:5117";
     const bucket = `artifacts-native-test-${randomUUID().slice(0, 8)}`;
@@ -156,7 +94,6 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
       AWS_SECRET_ACCESS_KEY: credentials.secretAccessKey,
       AWS_SESSION_TOKEN: "",
       AWS_REGION: region,
-      S3_ENDPOINT: endpoint,
     };
     const store = new FleetStore(client, `s3://${bucket}`);
     const nodePorts = [reservePort(), reservePort()];
@@ -168,7 +105,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
     const configPath = join(directory, "wrangler.jsonc");
     const children: ReturnType<typeof Bun.spawn>[] = [];
     let logs = "";
-    let operator: CelldFleetOperator | undefined;
+    let operator: WorkerdFleetOperator | undefined;
     try {
       // A newly started fixture container can accept TCP before S3 is ready.
       const fixtureDeadline = Date.now() + 30_000;
@@ -182,7 +119,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         }
       }
       await client.send(new CreateBucketCommand({ Bucket: bucket }));
-      const config = await prepareCelldConfig(
+      const config = await prepareHostConfig(
         resolve(import.meta.dir, "../../wrangler.jsonc"),
         configPath,
         {
@@ -192,9 +129,9 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
       );
       config.vars = {
         ...(config.vars as object),
-        NATIVE_CELLD_TRUSTED_APPS: "true",
-        NATIVE_CELLD_FLEET_OPERATOR_URL: `http://127.0.0.1:${operatorPort}/`,
-        NATIVE_CELLD_FLEET_OPERATOR_TOKEN: operatorToken,
+        NATIVE_WORKERD_TRUSTED_APPS: "true",
+        NATIVE_WORKERD_FLEET_OPERATOR_URL: `http://127.0.0.1:${operatorPort}/`,
+        NATIVE_WORKERD_FLEET_OPERATOR_TOKEN: operatorToken,
         HOST_ONLY_SECRET: "host-fixture-secret",
       };
       await writeFile(configPath, JSON.stringify(config));
@@ -202,45 +139,22 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         const port = nodePorts[index]!;
         const peerPort = reservePort();
         const child = Bun.spawn(
-          workerd ? [process.execPath, resolve(import.meta.dir, "fleet.ts"), "--workerd-node"] : [
-            binary,
-            "--bucket",
-            `s3://${bucket}`,
-            "--endpoint",
-            endpoint,
-            "--region",
-            region,
-            "--listen",
-            `127.0.0.1:${port}`,
-            "--internal-listen",
-            `127.0.0.1:${peerPort}`,
-            "--advertise",
-            `127.0.0.1:${peerPort}`,
-          ],
+          [process.execPath, resolve(import.meta.dir, "fleet.ts"), "--workerd-node"],
           {
             cwd: directory,
             env: {
               ...process.env,
               ...environment,
-              ...(workerd ? {
-                NATIVE_FLEET_RUNTIME: "workerd",
-                NATIVE_CELLD_FLEET_OPERATOR_TOKEN: operatorToken,
-                NATIVE_CELLD_FLEET_NODE_PORT: String(port),
-                WORKERD_ADMIN_PORT: String(controlPorts[index]),
-                WORKERD_APP_PORT_BASE: String(reserveAppPorts(index)),
-                WORKERD_CLUSTER_ADDR: `127.0.0.1:${peerPort}`,
-                WORKERD_CLUSTER_BUCKET: `s3://${bucket}`,
-                WORKERD_CLUSTER_KEY: "ac".repeat(32),
-                WORKERD_BIN: binary,
-                WORKERD_NODE_ROOT: join(directory, `node-${index}`),
-                AWS_ENDPOINT_URL_S3: endpoint,
-              } : {}),
-              CELLD_NODE: `fixture-${index}-${randomUUID()}`,
-              CELLD_WATCH: join(directory, `node-${index}`),
-              // Keep one node slower than Bun's default HTTP idle timeout.
-              CELLD_DEPLOY_POLL_S: index === 1 ? "15" : "1",
-              CELLD_READY_FLEET_GATE_MS: "0",
-              CELLD_IDLE_EVICT_S: "60",
+              NATIVE_WORKERD_FLEET_OPERATOR_TOKEN: operatorToken,
+              NATIVE_WORKERD_FLEET_NODE_PORT: String(port),
+              WORKERD_ADMIN_PORT: String(controlPorts[index]),
+              WORKERD_APP_PORT_BASE: String(reserveAppPorts(index)),
+              WORKERD_CLUSTER_ADDR: `127.0.0.1:${peerPort}`,
+              WORKERD_CLUSTER_BUCKET: `s3://${bucket}`,
+              WORKERD_CLUSTER_KEY: "ac".repeat(32),
+              WORKERD_BIN: binary,
+              WORKERD_NODE_ROOT: join(directory, `node-${index}`),
+              AWS_ENDPOINT_URL_S3: endpoint,
               RUST_LOG: "warn",
             },
             stdout: "pipe",
@@ -256,38 +170,30 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
             })();
         return child;
       }
-      if (!workerd) for (const index of nodePorts.keys()) startNode(index);
-      operator = new CelldFleetOperator({
+      operator = new WorkerdFleetOperator({
         bucket: `s3://${bucket}`,
         config: configPath,
         token: operatorToken,
-        binary,
-        endpoint,
-        region,
         client,
-        environment,
-        nodes: workerd ? controls : nodes, runtime,
-        readinessTimeoutMs: workerd ? 110_000 : 45_000,
+        nodes: controls,
       });
       await operator.start();
       operator.serve({ port: operatorPort });
-      await operator.publishHost(!workerd);
-      if (workerd) {
-        for (const index of nodePorts.keys()) startNode(index);
-        for (const [index, url] of controls.entries()) {
-          const deadline = Date.now() + 45_000;
-          let ready = false;
-          while (!ready && Date.now() < deadline && children[index]!.exitCode === null) {
-            try {
-              const response = await fetch(url + "/ready", { headers: { authorization: `Bearer ${operatorToken}` }, signal: AbortSignal.timeout(1000) });
-              ready = response.ok;
-              await response.body?.cancel();
-            } catch { /* Node is starting. */ }
-            if (!ready) await Bun.sleep(150);
-          }
-          expect(ready, logs).toBe(true);
-          expect((await fetch(url + "/ready")).status).toBe(401);
+      await operator.publishHost(false);
+      for (const index of nodePorts.keys()) startNode(index);
+      for (const [index, url] of controls.entries()) {
+        const deadline = Date.now() + 45_000;
+        let ready = false;
+        while (!ready && Date.now() < deadline && children[index]!.exitCode === null) {
+          try {
+            const response = await fetch(url + "/ready", { headers: { authorization: `Bearer ${operatorToken}` }, signal: AbortSignal.timeout(1000) });
+            ready = response.ok;
+            await response.body?.cancel();
+          } catch { /* Node is starting. */ }
+          if (!ready) await Bun.sleep(150);
         }
+        expect(ready, logs).toBe(true);
+        expect((await fetch(url + "/ready")).status).toBe(401);
       }
       const galleryBundle = await readFile(
         resolve(import.meta.dir, "../../dist/cloudflare/assets/gallery.js"),
@@ -303,8 +209,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         expect(bundle.headers.get("content-type")).toContain("javascript");
         expect(await bundle.text(), logs).toBe(galleryBundle);
       }
-      if (workerd) expect((await currentPublication(store))?.value.host).toMatch(/^[a-f0-9]{64}$/);
-      else expect((await store.json<FleetPointer>("deploy/current.json"))?.value.script_name).toBe("canvas");
+      expect((await currentPublication(store))?.value.host).toMatch(/^[a-f0-9]{64}$/);
       const source = (
         await readFile(
           resolve(import.meta.dir, "../../examples/native-worker/worker.ts"),
@@ -351,7 +256,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         name: "fixture",
         source,
         manifest,
-        provider: "celld-fleet",
+        provider: "workerd-fleet",
         expected_revision: null,
       });
       expect(missing.result.isError, JSON.stringify(missing)).toBe(true);
@@ -441,8 +346,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         count: 3,
         visits: 3,
       });
-      if (workerd) expect((await currentPublication(store))?.value.host).toMatch(/^[a-f0-9]{64}$/);
-      else expect((await store.json<FleetPointer>("deploy/current.json"))?.value.script_name).toBe("canvas");
+      expect((await currentPublication(store))?.value.host).toMatch(/^[a-f0-9]{64}$/);
       await operator.publishHost();
       expect(await (await invoke("/rpc", 1)).json(), logs).toMatchObject({
         count: 4,
@@ -469,7 +373,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
             secrets: [],
             triggers: { ...manifest.triggers, crons: [] },
           },
-          provider: "celld-fleet",
+          provider: "workerd-fleet",
           expected_revision: null,
         },
         1,
@@ -508,17 +412,12 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         visits: 6,
       });
       await operator.close();
-      operator = new CelldFleetOperator({
+      operator = new WorkerdFleetOperator({
         bucket: `s3://${bucket}`,
         config: configPath,
         token: operatorToken,
-        binary,
-        endpoint,
-        region,
         client,
-        environment,
-        nodes: workerd ? controls : nodes, runtime,
-        readinessTimeoutMs: workerd ? 110_000 : 45_000,
+        nodes: controls,
       });
       await operator.start();
       operator.serve({ port: operatorPort });
@@ -529,7 +428,7 @@ test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
         visits: 6,
       });
     } catch (error) {
-      if (workerd) console.error(logs.slice(-6000));
+      console.error(logs.slice(-6000));
       if (error instanceof Error && error.cause) console.error(error.cause);
       throw error;
     } finally {
@@ -569,7 +468,7 @@ test("a reused PID cannot make a fleet node signal another process", async () =>
   } finally { await rm(root, { recursive: true, force: true }); }
 });
 
-test.skipIf(!workerd || process.env.NATIVE_WORKER_FLEET !== "1")(
+test.skipIf(process.env.NATIVE_WORKER_FLEET !== "1")(
   "workerd host remains reachable to repair failed app adoption and keeps two releases",
   async () => {
     const root = await mkdtemp(join(tmpdir(), "artifacts-fleet-recovery-"));
@@ -596,7 +495,7 @@ test.skipIf(!workerd || process.env.NATIVE_WORKER_FLEET !== "1")(
       await writeFile(main, `export default { fetch(request, env) {
         if (new URL(request.url).pathname !== "/invoke") return new Response("healthy");
         return env.ARTIFACTS_NATIVE_ROUTER.fetch(new Request("http://native-router.invalid/apps/${app}", {
-          headers: { authorization: "Bearer " + env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN,
+          headers: { authorization: "Bearer " + env.NATIVE_WORKERD_FLEET_OPERATOR_TOKEN,
             "x-artifacts-target-url": "https://example.invalid/", "x-artifacts-fleet-revision": "${revision}" }
         }));
       } };`);

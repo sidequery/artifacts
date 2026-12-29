@@ -212,7 +212,7 @@ export class WorkerdFleetPublisher {
     const config: HostConfig = {
       ...this.host, main,
       ...(this.host.assets ? { assets: { ...this.host.assets, directory: "assets" } } : {}),
-      vars: { ...this.host.vars, ARTIFACTS_RUNTIME: "workerd", NATIVE_CELLD_FLEET_OPERATOR_TOKEN: this.token },
+      vars: { ...this.host.vars, NATIVE_WORKERD_FLEET_OPERATOR_TOKEN: this.token },
     };
     const host = await this.save(Buffer.from(JSON.stringify({ config, files })));
     // An offline import publishes only after all content and data are present.
