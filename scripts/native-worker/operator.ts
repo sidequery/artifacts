@@ -1,9 +1,9 @@
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, open, readFile, readdir, rename, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { Database } from "bun:sqlite";
-import { artifactDataRoot, CELLD_VERSION, ensureCelldRuntime } from "../../src/local/celld-runtime";
+import { artifactDataRoot } from "../../src/local/data-root";
+import { ensureWorkerdRuntime, WORKERD_VERSION } from "../../src/local/workerd-runtime";
 import { parseManifest, type ResourceLedger } from "../../cloudflare/native-worker/manifest";
 import { classAlias, resourceName, workerName, type NativeDeployment, type ProviderResult } from "../../cloudflare/native-worker/types";
 
@@ -13,11 +13,15 @@ const NAME = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 const RESOURCE_TYPES = new Set(["durable-object", "kv", "r2", "d1", "queue"]);
 const MAX_REQUEST_BYTES = 16 * 1024 * 1024;
 
-// celld dev deliberately disables forwarded host/protocol trust. This adapter
-// restores a URL supplied by the authenticated operator, not an auth capability.
+// Restore the URL supplied by the authenticated operator. A request routed by
+// the operator always has a target, including requests to the readiness path.
 // Native bindings, named exports, and non-HTTP event handlers remain native.
-const routingAdapter = `import app from "./app.js";
+const readyPath = "/.well-known/artifacts/ready";
+export const workerdRoutingAdapter = `import app from "./app.js";
 export * from "./app.js";
+function probe(request) {
+  return !request.headers.has("x-artifacts-target-url") && new URL(request.url).pathname === "${readyPath}";
+}
 function restoreRequest(request) {
   const target = request.headers.get("x-artifacts-target-url");
   if (!target) throw new Error("Missing operator target URL");
@@ -28,23 +32,22 @@ function restoreRequest(request) {
 }
 const routed = typeof app === "function"
   ? class extends app {
-      fetch(request, ...args) { return super.fetch(restoreRequest(request), ...args); }
+      fetch(request, ...args) { return probe(request) ? Response.json({ok:true}) : super.fetch(restoreRequest(request), ...args); }
     }
   : Object.assign(Object.create(app), {
-      fetch(request, ...args) { return app.fetch(restoreRequest(request), ...args); }
+      fetch(request, ...args) { return probe(request) ? Response.json({ok:true}) : app.fetch(restoreRequest(request), ...args); }
     });
 export default routed;
 `;
 
 type SavedDeployment = Omit<NativeDeployment, "secrets"> & { secretFile: string };
-type Journal = { active?: SavedDeployment; desired?: SavedDeployment; resources: ResourceLedger };
+export type Journal = { active?: SavedDeployment; desired?: SavedDeployment; resources: ResourceLedger };
 type RuntimeRecord = { pid: number; command: string[]; port: number };
 type Runtime = { child: ReturnType<typeof Bun.spawn>; record: RuntimeRecord; stopping: boolean; ready: boolean };
 type Options = {
   root: string;
   token: string;
   binary?: string;
-  esbuild?: string;
   startupTimeoutMs?: number;
 };
 
@@ -97,13 +100,13 @@ export function validateDeployment(value: unknown): NativeDeployment {
   };
 }
 
-/** Only app bindings enter celld; no controller environment or provider credentials. */
-export function celldConfig(deployment: Omit<NativeDeployment, "secrets">) {
+/** Only app bindings enter the runtime. Controller credentials stay in the operator. */
+export function workerdConfig(deployment: Omit<NativeDeployment, "secrets">) {
   const { manifest } = deployment.revision;
   const ledger = deployment.resources;
   const bindings = Object.entries(manifest.bindings);
   return {
-    name: workerName(deployment.app), main: "worker.js",
+    name: workerName(deployment.app), main: "worker.js", no_bundle: true,
     compatibility_date: manifest.compatibility_date, compatibility_flags: manifest.compatibility_flags,
     vars: manifest.vars,
     durable_objects: { bindings: bindings.filter(([, b]) => b.type === "durable-object").map(([name, b]) => ({ name, class_name: classAlias(ledger[b.resource]!.id) })) },
@@ -137,6 +140,26 @@ async function readJson<T>(path: string): Promise<T | undefined> {
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
 }
 
+/** Refuse a partial or old installation before downloading a runtime or starting any app. */
+export async function checkOperatorRoot(root: string) {
+  const migration = "This operator root contains celld data. Stop the old operator and run operator.ts --migrate <new-root>.";
+  const recorded = await readJson<{ runtime: string }>(join(root, "runtime.json"));
+  if (recorded?.runtime === "celld") throw new Error(migration);
+  if (recorded !== undefined && recorded?.runtime !== "workerd") throw new Error("Invalid native operator runtime record");
+  for (const app of await readdir(join(root, "apps"))) {
+    if (!UUID.test(app)) continue;
+    const dir = join(root, "apps", app);
+    let project: string[];
+    try { project = await readdir(join(dir, "project")); }
+    catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; project = []; }
+    if (project.includes(".celld")) throw new Error(migration);
+    const journal = await readJson<Journal>(join(dir, "deployment.json"));
+    if (journal?.active && (!project.includes(".workerd") || !(await readdir(join(dir, "project", ".workerd"))).length)) {
+      throw new Error(`Missing native app state for ${app}. Restore the operator root before starting.`);
+    }
+  }
+}
+
 function alive(pid: number) {
   try { process.kill(pid, 0); return true; }
   catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return false; throw error; }
@@ -150,11 +173,10 @@ async function processCommand(pid: number): Promise<string> {
 }
 
 /** One operator owns a data root; one serialized lifecycle owns each app. */
-export class CelldOperator {
+export class LocalWorkerOperator {
   private readonly root: string;
   private readonly tokenHash: Buffer;
   private binary = "";
-  private esbuild = "";
   private closed = false;
   private rootLock?: Database;
   private runtimes = new Map<string, Runtime>();
@@ -201,29 +223,20 @@ export class CelldOperator {
     this.rootLock = lock;
     try {
       await chmod(lockPath, 0o600);
-      this.binary = resolve(this.options.binary ?? await ensureCelldRuntime({ dataRoot: join(this.root, "runtime") }));
-      if (this.options.esbuild) this.esbuild = resolve(this.options.esbuild);
-      else {
-        // The installed package launcher may use a Node shebang. Invoke it with
-        // our existing Bun runtime so a hoisted install needs neither host PATH
-        // inheritance nor a separately installed Node executable.
-        const launcher = fileURLToPath(import.meta.resolve("esbuild/bin/esbuild"));
-        const file = await open(launcher, "r");
-        const prefix = Buffer.alloc(64);
-        try { await file.read(prefix, 0, prefix.length, 0); } finally { await file.close(); }
-        if (prefix.toString().startsWith("#!/usr/bin/env node")) {
-          const command = [process.execPath, launcher].map(path => `'${path.replaceAll("'", "'\\''")}'`).join(" ");
-          this.esbuild = join(this.root, "runtime", "esbuild");
-          await atomicWrite(this.esbuild, `#!/bin/sh\nexec ${command} "$@"\n`);
-          await chmod(this.esbuild, 0o700);
-        } else this.esbuild = launcher; // esbuild's postinstall can replace the launcher with its native binary.
-      }
+      await mkdir(join(this.root, "apps"), { recursive: true, mode: 0o700 });
+      await checkOperatorRoot(this.root);
+      this.binary = resolve(this.options.binary ?? await ensureWorkerdRuntime({ dataRoot: join(this.root, "runtime") }));
       if (this.options.binary) {
         const version = Bun.spawn([this.binary, "--version"], { stdout: "pipe", stderr: "ignore", env: { PATH: "/usr/bin:/bin" } });
         const output = (await new Response(version.stdout).text()).trim();
-        if (await version.exited !== 0 || !output.split(/\r?\n/).includes(`celld ${CELLD_VERSION}`)) throw new Error(`Operator requires celld ${CELLD_VERSION}`);
+        // workerd reports its compatibility date, not the npm patch revision.
+        const date = WORKERD_VERSION.split(".")[1]!;
+        const expected = `workerd ${date.slice(0,4)}-${date.slice(4,6)}-${date.slice(6)}`;
+        if (await version.exited !== 0 || !output.split(/\r?\n/).includes(expected)) throw new Error(`Operator requires ${expected}`);
       }
-      await mkdir(join(this.root, "apps"), { recursive: true, mode: 0o700 });
+      if (!await Bun.file(join(this.root, "runtime.json")).exists()) {
+        await atomicWrite(join(this.root, "runtime.json"), JSON.stringify({ runtime: "workerd" }));
+      }
       for (const app of await readdir(join(this.root, "apps"))) {
         if (!UUID.test(app)) continue;
         // A broken app must not prevent other apps or the repair API starting.
@@ -267,7 +280,7 @@ export class CelldOperator {
     if (!match || !UUID.test(match[1]!)) return Response.json({ error: "Not found" }, { status: 404 });
     if (request.headers.get("upgrade")) return Response.json({ error: "WebSocket proxying is not supported by this operator" }, { status: 501 });
     const runtime = this.runtimes.get(match[1]!);
-    if (!runtime || runtime.stopping || runtime.child.exitCode !== null) return Response.json({ error: "App unavailable" }, { status: 503 });
+    if (!runtime?.ready || runtime.stopping || runtime.child.exitCode !== null) return Response.json({ error: "App unavailable" }, { status: 503 });
     let target: URL;
     try {
       target = new URL(request.headers.get("x-artifacts-target-url") ?? `${url.origin}${match[2] ?? "/"}${url.search}`);
@@ -350,12 +363,12 @@ export class CelldOperator {
     if (saved.app !== app || !UUID.test(saved.secretFile.replace(/\.json$/, ""))) throw new Error("Invalid deployment journal");
     const secrets = await readJson<Record<string, string>>(join(this.directory(app), "secrets", saved.secretFile));
     const deployment = validateDeployment({ ...saved, secrets });
-    // celld reads .dev.vars with dotenv semantics. Use a private config containing
-    // the app's variables to preserve arbitrary secret strings without interpolation.
-    const config = { ...celldConfig(deployment), vars: { ...deployment.revision.manifest.vars, ...deployment.secrets } };
+    // Only scan the two precompiled modules. Keep private state outside the module graph.
+    const config = { ...workerdConfig(deployment), main: "modules/worker.js" };
+    config.vars = { ...deployment.revision.manifest.vars, ...deployment.secrets };
     const staging = join(this.directory(app), "staged");
     await atomicWrite(join(staging, "app.js"), deployment.revision.code);
-    await atomicWrite(join(staging, "worker.js"), routingAdapter);
+    await atomicWrite(join(staging, "worker.js"), workerdRoutingAdapter);
     await atomicWrite(join(staging, "wrangler.jsonc"), JSON.stringify(config));
     return staging;
   }
@@ -363,9 +376,10 @@ export class CelldOperator {
   private async install(app: string, saved: SavedDeployment, staged?: string) {
     const staging = staged ?? await this.stage(app, saved);
     const project = join(this.directory(app), "project");
-    await mkdir(project, { recursive: true, mode: 0o700 });
-    await rename(join(staging, "app.js"), join(project, "app.js"));
-    await rename(join(staging, "worker.js"), join(project, "worker.js"));
+    const modules = join(project, "modules");
+    await mkdir(modules, { recursive: true, mode: 0o700 });
+    await rename(join(staging, "app.js"), join(modules, "app.js"));
+    await rename(join(staging, "worker.js"), join(modules, "worker.js"));
     await rename(join(staging, "wrangler.jsonc"), join(project, "wrangler.jsonc"));
   }
 
@@ -404,13 +418,14 @@ export class CelldOperator {
     const port = listener.port;
     listener.stop(true);
     const directory = this.directory(app);
-    const command = [this.binary, "dev", join(directory, "project"), "--host", "127.0.0.1", "--port", String(port), "--no-watch"];
+    const project = join(directory, "project");
+    const command = [this.binary, "serve", "--experimental", "--data-dir", join(project, ".workerd"), "-s", `http=127.0.0.1:${port}`, join(project, "wrangler.jsonc")];
     // The child publishes its own PID before exec so a controller crash during
-    // readiness does not strand an unrecorded celld supervisor.
+    // readiness does not strand an unrecorded workerd process.
     await atomicWrite(join(directory, "launch.json"), JSON.stringify({ command, port }));
     const child = Bun.spawn(["/bin/sh", "-c", 'umask 077; printf "%s" "$$" > "$1"; shift; exec "$@"', "native-worker", join(directory, "runtime.pid"), ...command], {
       cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe",
-      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: directory, TMPDIR: directory, CELLD_ESBUILD: this.esbuild, NO_COLOR: "1" },
+      env: { PATH: "/usr/bin:/bin:/usr/sbin:/sbin", HOME: directory, TMPDIR: directory, NO_COLOR: "1" },
     });
     const runtime: Runtime = { child, record: { pid: child.pid, command, port }, stopping: false, ready: false };
     this.runtimes.set(app, runtime);
@@ -426,13 +441,13 @@ export class CelldOperator {
     const deadline = Date.now() + (this.options.startupTimeoutMs ?? 45_000);
     while (Date.now() < deadline && child.exitCode === null) {
       try {
-        const response = await fetch(`http://127.0.0.1:${port}/.well-known/celld/health`, { signal: AbortSignal.timeout(1000) });
+        const response = await fetch(`http://127.0.0.1:${port}${readyPath}`, { signal: AbortSignal.timeout(1000), redirect: "manual" });
         if (response.ok && (await response.json() as { ok?: boolean }).ok === true) { runtime.ready = true; return; }
       } catch {}
       await Bun.sleep(100);
     }
     await this.stop(app);
-    throw new Error("celld runtime did not become ready");
+    throw new Error(`workerd runtime did not become ready`);
   }
 
   private async stop(app: string) {
@@ -446,7 +461,7 @@ export class CelldOperator {
         runtime.child.exited.then(() => true),
         new Promise<boolean>(resolve => { timeout = setTimeout(() => resolve(false), 40_000); }),
       ]).finally(() => clearTimeout(timeout));
-      if (!stopped) throw new Error("celld did not stop; refusing another writer on retained state");
+      if (!stopped) throw new Error(`workerd did not stop; refusing another writer on retained state`);
     }
     this.runtimes.delete(app);
     await rm(join(this.directory(app), "runtime.pid"), { force: true });
@@ -468,12 +483,11 @@ export class CelldOperator {
       while (alive(pid) && Date.now() < deadline) await Bun.sleep(100);
       if (alive(pid)) throw new Error("Previous runtime has not stopped");
     }
-    // A forcibly killed dev supervisor can leave its node alive on some hosts.
-    // Do not start a second writer merely because the supervisor PID is gone.
+    // Do not start a second writer if the previous listener is still active.
     let oldListener = false;
     try {
-      const response = await fetch(`http://127.0.0.1:${launch.port}/.well-known/celld/health`, { signal: AbortSignal.timeout(1000) });
-      oldListener = response.ok;
+      const response = await fetch(`http://127.0.0.1:${launch.port}${readyPath}`, { signal: AbortSignal.timeout(1000), redirect: "manual" });
+      oldListener = true;
       await response.body?.cancel();
     } catch {}
     if (oldListener) throw new Error("Previous runtime listener remains active; refusing another writer");
@@ -500,12 +514,29 @@ export class CelldOperator {
   }
 }
 
-if (import.meta.main) {
+if (import.meta.main && process.argv[2] === "--migrate") {
+  const usage = "Usage: operator.ts --migrate <new-operator-root> [--names FILE] [--facet=NAME ...]";
+  if (!process.argv[3] || process.argv[3].startsWith("-")) throw new Error(usage);
+  const facets: string[] = [];
+  let namesFile: string | undefined;
+  for (let i = 4; i < process.argv.length; i++) {
+    const arg = process.argv[i]!;
+    if (arg.startsWith("--facet=") && arg.length > 8) facets.push(arg.slice(8));
+    else if (arg === "--names" && !namesFile && process.argv[i + 1]) namesFile = process.argv[++i];
+    else throw new Error(usage);
+  }
+  const { migrateNativeOperator } = await import("./operator-migration");
+  const source = process.env.NATIVE_WORKER_OPERATOR_ROOT ?? join(artifactDataRoot(), "native-workers");
+  const names = namesFile ? JSON.parse(await readFile(namesFile, "utf8")) : {};
+  const count = await migrateNativeOperator(source, process.argv[3], process.env.WORKERD_BIN, validateDeployment, facets, names);
+  console.log(`Migrated ${count} native apps. Set NATIVE_WORKER_OPERATOR_ROOT to the new directory before starting the operator.`);
+} else if (import.meta.main) {
+  if (process.argv[2] !== undefined) throw new Error("Unexpected operator argument");
   const token = process.env.NATIVE_WORKER_OPERATOR_TOKEN;
   if (!token) throw new Error("NATIVE_WORKER_OPERATOR_TOKEN is required");
-  const operator = new CelldOperator({
+  const operator = new LocalWorkerOperator({
     root: process.env.NATIVE_WORKER_OPERATOR_ROOT ?? join(artifactDataRoot(), "native-workers"), token,
-    binary: process.env.CELLD_BIN, esbuild: process.env.CELLD_ESBUILD,
+    binary: process.env.WORKERD_BIN,
   });
   await operator.start();
   const server = operator.serve({ hostname: process.env.NATIVE_WORKER_OPERATOR_HOST ?? "127.0.0.1", port: Number(process.env.NATIVE_WORKER_OPERATOR_PORT ?? 4792) });

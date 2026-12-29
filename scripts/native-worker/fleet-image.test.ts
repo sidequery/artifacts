@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 test.skipIf(!process.env.FLEET_OPERATOR_DOCKER_IMAGE)(
-  "fleet publisher image runs pinned celld and sends host releases through the authenticated singleton",
+  "fleet publisher image runs pinned workerd and sends host releases through the authenticated singleton",
   async () => {
     const image = process.env.FLEET_OPERATOR_DOCKER_IMAGE!;
     const token = "fleet-image-fixture-token-with-32-characters";
@@ -24,7 +24,7 @@ test.skipIf(!process.env.FLEET_OPERATOR_DOCKER_IMAGE)(
           "run",
           "--rm",
           "--entrypoint",
-          "/usr/local/bin/celld",
+          "/usr/local/bin/workerd",
           image,
           "--version",
         ],
@@ -35,7 +35,7 @@ test.skipIf(!process.env.FLEET_OPERATOR_DOCKER_IMAGE)(
         new Response(version.stderr).text(),
       ]);
       expect(await version.exited).toBe(0);
-      expect(output.trim()).toBe("celld 0.6.1");
+      expect(output.trim().split(/\r?\n/)).toContain("workerd 2026-12-25");
       const job = Bun.spawn(
         [
           "docker",
@@ -44,9 +44,9 @@ test.skipIf(!process.env.FLEET_OPERATOR_DOCKER_IMAGE)(
           "--add-host",
           "host.docker.internal:host-gateway",
           "-e",
-          `NATIVE_CELLD_FLEET_OPERATOR_TOKEN=${token}`,
+          `NATIVE_WORKERD_FLEET_OPERATOR_TOKEN=${token}`,
           "-e",
-          `NATIVE_CELLD_FLEET_RELEASE_URL=http://host.docker.internal:${server.port}/api/native-operator/host`,
+          `NATIVE_WORKERD_FLEET_RELEASE_URL=http://host.docker.internal:${server.port}/api/native-operator/host`,
           image,
           "--request-host",
         ],

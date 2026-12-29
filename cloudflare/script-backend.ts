@@ -14,7 +14,7 @@ export type ScriptRequest = {code: string; hash: string; secrets: Record<string,
 export type ScheduleIdentity = {libraryKey: string; workspace: string; name: string; origin: string};
 export type ScriptSchedule = ScheduleTiming & { paused: boolean; next_run_at: number | null; request: ArtifactHttpRequest};
 export type ScriptRun = {id: string; revision: string; trigger: string; started_at: string; finished_at: string | null; duration_ms: number | null; status: string; http_status: number | null};
-type Env = { LOADER: WorkerLoader; SCRIPTS: DurableObjectNamespace<ScriptLibrary>; LINKS: DurableObjectNamespace<ArtifactLinks>; ARTIFACTS_RUNTIME?: string };
+type Env = { LOADER: WorkerLoader; SCRIPTS: DurableObjectNamespace<ScriptLibrary>; LINKS: DurableObjectNamespace<ArtifactLinks> };
 declare abstract class ScriptFacet extends DurableObject { takeLogs(): ScriptLog[]; }
 const RUN_HEADER = "x-artifact-internal-run";
 export const SCRIPT_HEADER = "x-artifact-internal-script";
@@ -53,7 +53,7 @@ export class ScriptBackend extends DurableObject<Env> {
   private facet?: Fetcher<ScriptFacet>;
   constructor(state: DurableObjectState, env: Env) {
     super(state,env);
-    this.runtimeConfig = scriptRuntimeConfig(env.ARTIFACTS_RUNTIME);
+    this.runtimeConfig = scriptRuntimeConfig();
     state.storage.sql.exec("create table if not exists execution_logs(id integer primary key autoincrement,timestamp text not null,level text not null,message text not null)");
     if (!state.storage.sql.exec<{name: string}>("pragma table_info(execution_logs)").toArray().some(column => column.name === "run_id")) state.storage.sql.exec("alter table execution_logs add column run_id text");
     state.storage.sql.exec("create table if not exists execution_runs(id text primary key,revision text not null,trigger text not null,started_at text not null,finished_at text,duration_ms integer,status text not null,http_status integer)");
@@ -80,7 +80,7 @@ export class ScriptBackend extends DurableObject<Env> {
       return {ok:true};
     } catch { return {ok:false,error:"Script module could not initialize"}; }
   }
-  // Generic RPC must contain only data: celld cannot transfer RPC streams.
+  // Keep RPC results serializable.
   async request(input: Omit<ScriptRequest, "request"> & {request: ArtifactHttpRequest; origin: string}) {
     const incoming = nativeRequest(input.request);
     const request = new Request(new URL(new URL(incoming.url).pathname + new URL(incoming.url).search, input.origin), incoming);
@@ -114,7 +114,7 @@ export class ScriptBackend extends DurableObject<Env> {
     const started=Date.now(), runId=input.run_id ?? crypto.randomUUID();
     this.ctx.storage.sql.exec("insert or ignore into execution_runs(id,revision,trigger,started_at,status) values(?,?,?,?,?)",runId,input.hash,input.trigger??"http",new Date(started).toISOString(),"running");
     try {
-      // Use the native fetch bridge: celld's generic RPC cannot clone Request.
+      // Send the Request through the native fetch bridge.
       // Restore the caller's header before user code sees the request.
       const request = new Request(input.request);
       request.headers.set(RUN_HEADER, JSON.stringify({ id: runId, original: request.headers.get(RUN_HEADER) }));

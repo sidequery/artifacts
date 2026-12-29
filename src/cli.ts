@@ -6,7 +6,8 @@ import { join, resolve } from "node:path";
 import { flagBoolean, flagString, parseArgs, type ParsedArgs } from "./args";
 import { artifactsDirFrom } from "./artifactFile";
 import { clearServerReady, ServerDaemonManager, writeServerReady } from "./local/server-daemon";
-import { runCelldServer } from "./local/server";
+import { runArtifactServer } from "./local/server";
+import { migrateHost, rollbackHost } from "./local/host-migration";
 import { writeDaemonState, daemonStatePath } from "./local/preview-daemon";
 import { createHerdrClient, type PanePlacement } from "./herdr";
 import { runMcpServer } from "./mcp/stdio";
@@ -21,19 +22,44 @@ type ServerManager = Pick<ServerDaemonManager, "start" | "stop" | "status" | "lo
 
 export async function runServerCommand(args: ParsedArgs, dependencies: {
   manager?: ServerManager;
-  runForeground?: typeof runCelldServer;
+  runForeground?: typeof runArtifactServer;
   signal?: AbortSignal;
   stdout?: (value: string) => void;
 } = {}): Promise<boolean> {
   if (args.command !== "server" && args.command !== "host") return false;
+  const action = args.positionals[0];
+  const stdout = dependencies.stdout ?? (value => process.stdout.write(value));
+  if (args.positionals.length > 1) throw new Error("server accepts at most one subcommand");
+  for (const key of ["state-dir", "config", "names", "cluster-addr"]) {
+    if (key in args.flags && !flagString(args.flags, key)?.trim()) throw new Error(`--${key} requires a value`);
+  }
+  if (action === "migrate" || action === "rollback") {
+    const allowed = action === "migrate" ? ["state-dir", "config", "check", "names"] : ["state-dir"];
+    for (const key of Object.keys(args.flags)) if (!allowed.includes(key)) throw new Error(`Unknown ${action} option: --${key}`);
+    if ("check" in args.flags && args.flags.check !== true) throw new Error("Use --check without a value");
+    const stateDir = flagString(args.flags, "state-dir");
+    const controller = new AbortController();
+    const cancel = () => controller.abort();
+    process.once("SIGINT", cancel);
+    process.once("SIGTERM", cancel);
+    try {
+      const result = action === "rollback" ? await rollbackHost(stateDir) : await migrateHost({
+        stateDir, config: flagString(args.flags, "config"), names: flagString(args.flags, "names"),
+        check: flagBoolean(args.flags, "check"), signal: dependencies.signal ?? controller.signal,
+      });
+      stdout(JSON.stringify(result, null, 2) + "\n");
+    } finally {
+      process.off("SIGINT", cancel);
+      process.off("SIGTERM", cancel);
+    }
+    return true;
+  }
+  if (action && ("config" in args.flags || "cluster-addr" in args.flags)) throw new Error("Custom configurations require the foreground host");
   if (args.command === "host") {
-    const allowed = new Set(["port", "at-login", "state-dir", "dir", "history-db"]);
+    const allowed = new Set(["port", "at-login", "state-dir", "dir", "history-db", "config", "cluster-addr"]);
     if (args.positionals[0] === "logs") allowed.add("lines");
     for (const name of Object.keys(args.flags)) if (!allowed.has(name)) throw new Error(`Unknown host option: --${name}`);
   }
-  const action = args.positionals[0];
-  if (args.positionals.length > 1) throw new Error("server accepts at most one subcommand");
-  const stdout = dependencies.stdout ?? (value => process.stdout.write(value));
   const numberFlag = (key: string, fallback?: number) => {
     const raw = args.flags[key];
     return raw === undefined ? fallback : Number(raw === true ? NaN : raw);
@@ -74,9 +100,11 @@ export async function runServerCommand(args: ParsedArgs, dependencies: {
     process.once("SIGTERM", stop);
   }
   try {
-    await (dependencies.runForeground ?? runCelldServer)({
+    await (dependencies.runForeground ?? runArtifactServer)({
       port,
       stateDir,
+      config: flagString(args.flags, "config"),
+      clusterAddr: flagString(args.flags, "cluster-addr"),
       signal,
       onReady: async url => {
         stdout(`${JSON.stringify({ ok: true, url, port: Number(new URL(url).port), stateDir: stateDir ? resolve(stateDir) : undefined }, null, 2)}\n`);
@@ -344,7 +372,9 @@ Usage:
   artifacts export --version VERSION_ID [--output ARCHIVE_JSON]
   artifacts import NEW_NAME --file ARCHIVE_JSON
   artifacts import NEW_NAME --stdin
-  artifacts host [--port 4786] [--state-dir PATH]
+  artifacts host [--port 4786] [--state-dir PATH] [--config FILE] [--cluster-addr IP:PORT]
+  artifacts host migrate [--check] [--state-dir PATH] [--config FILE] [--names FILE]
+  artifacts host rollback [--state-dir PATH]
   artifacts host install [--port 4786]
   artifacts host start [--port 4786] [--at-login]
   artifacts host stop | status | logs [--lines 100] | uninstall

@@ -10,13 +10,13 @@ test("embedded packages extract atomically, retain assets and reuse one version"
   try {
     const payload = await new Bun.Archive({
       "package/src/cli.ts": "console.log('embedded cli')", "package/package.json": '{"version":"test"}',
-      "package/native/celld": "runtime", "package/native/esbuild": "compiler", "package/dist/assets/icon.txt": "asset",
+      "package/native/workerd": "runtime", "package/dist/assets/icon.txt": "asset",
     }, { compress: "gzip" }).bytes();
     const hash = createHash("sha256").update(payload).digest("hex");
     const [a,b] = await Promise.all([extractStandalonePackage(payload, hash, directory), extractStandalonePackage(payload, hash, directory)]);
     expect(a).toBe(b);
     expect(await readFile(join(a, "dist/assets/icon.txt"), "utf8")).toBe("asset");
-    expect((await stat(join(a,"native/celld"))).mode & 0o777).toBe(0o700);
+    expect((await stat(join(a,"native/workerd"))).mode & 0o777).toBe(0o700);
     expect(await extractStandalonePackage(payload, hash, directory)).toBe(a);
     expect(await readdir(join(directory,"packages"))).toEqual([hash]);
     await expect(extractStandalonePackage(payload, "incorrect", directory)).rejects.toThrow("checksum");

@@ -1,3 +1,4 @@
+import { readyUrl } from "./cli-readiness";
 import { expect, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -36,9 +37,29 @@ test("one executable runs CLI, compiler and MCP without Bun or a source checkout
     expect(existsSync(join(packaged,"deployments"))).toBe(false);
     expect(existsSync(join(packaged,"dist/runner-status"))).toBe(false);
     const native = join(packaged,"native");
-    expect(await Bun.file(join(native,"celld")).exists()).toBe(true);
-    expect(await Bun.file(join(native,"esbuild")).exists()).toBe(true);
-    // Native executables were embedded; no managed runtime download was needed.
-    expect(existsSync(join(directory,"data/runtimes/celld"))).toBe(false);
+    expect(await readdir(native)).toEqual(["workerd"]);
+    // Exercise the embedded runtime with no interactive tools on PATH.
+    const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+    const port = listener.port;
+    listener.stop(true);
+    const host = Bun.spawn([binary, "host", "--port", String(port)], {
+      env, cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe",
+    });
+    const stderr = new Response(host.stderr).text();
+    const [startup, output] = host.stdout.tee();
+    const stdout = new Response(output).text();
+    try {
+      const origin = await readyUrl(startup, 45_000);
+      expect(origin).toBe(`http://127.0.0.1:${port}`);
+      const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(5000) });
+      await response.body?.cancel();
+      expect(response.ok).toBe(true);
+    } finally {
+      if (host.exitCode === null) host.kill("SIGTERM");
+      expect(await host.exited, await stderr).toBe(0);
+    }
+    expect(JSON.parse(await stdout)).toMatchObject({ ok: true, port });
+    // The embedded runtime runs without downloading another binary.
+    expect(existsSync(join(directory,"data/runtimes/workerd"))).toBe(false);
   } finally {await client?.close();await rm(directory,{recursive:true,force:true});}
 },180000);

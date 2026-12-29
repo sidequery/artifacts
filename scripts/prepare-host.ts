@@ -21,9 +21,9 @@ const supportedKeys = new Set([
   "r2_buckets",
 ]);
 
-export async function prepareCelldConfig(
+export async function prepareHostConfig(
   source = resolve(import.meta.dir, "../wrangler.jsonc"),
-  output = resolve(import.meta.dir, "../wrangler.celld.jsonc"),
+  output = resolve(import.meta.dir, "../wrangler.host.jsonc"),
   paths: { main?: string; assets?: string } = {},
 ) {
   const canonical = Bun.JSONC.parse(await Bun.file(source).text()) as Record<string, unknown>;
@@ -35,13 +35,13 @@ export async function prepareCelldConfig(
       directory: paths.assets ?? "./dist/cloudflare/assets",
     };
   }
-  config.vars = { ...(config.vars as Record<string, unknown> | undefined), ENVIRONMENT: "local", ARTIFACTS_RUNTIME: "celld" };
+  config.vars = { ...(config.vars as Record<string, unknown> | undefined), ENVIRONMENT: "local" };
   await Bun.write(output, `${JSON.stringify(config, null, 2)}\n`);
   return config;
 }
 
 if (import.meta.main) {
-  const output = resolve(process.cwd(), process.argv[2] ?? "wrangler.celld.jsonc");
-  await prepareCelldConfig(resolve(import.meta.dir, "../wrangler.jsonc"), output);
+  const output = resolve(process.cwd(), process.argv[2] ?? "wrangler.host.jsonc");
+  await prepareHostConfig(resolve(import.meta.dir, "../wrangler.jsonc"), output);
   console.log(`Wrote ${output}`);
 }

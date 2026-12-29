@@ -16,7 +16,7 @@ The provider list is open-ended: Better Auth includes ready-made integrations
 and a [generic OAuth/OIDC integration](https://better-auth.com/docs/plugins/generic-oauth)
 for other providers. Standard providers can be configured through deployment
 settings; custom behavior can be added in TypeScript. This works on both
-Cloudflare and your own servers with celld.
+Cloudflare and your own servers with workerd.
 
 For Cloudflare deployments, **Cloudflare Access is an alternative** that handles
 sign-in at Cloudflare's edge. You do not need Access to use Artifacts on Cloudflare.
@@ -65,7 +65,7 @@ sign-in. An administrator can give it a
 **Local host:** `artifacts host` serves `http://127.0.0.1:4786` and
 `http://127.0.0.1:4786/mcp` without sign-in in its default local configuration.
 For a shared or network deployment, an administrator must configure sign-in;
-see the setup below and the [celld deployment guide](celld-deployment.md).
+see the setup below and the [workerd deployment guide](workerd-deployment.md).
 
 ## Library and URL permissions
 
@@ -101,7 +101,7 @@ This section is for the person deploying Artifacts. Choose where sign-in happens
 
 | Mode | Use when | Required setup |
 | --- | --- | --- |
-| `better-auth` | You want provider sign-in hosted by Artifacts on Cloudflare or celld | Provider application, admission rule, deployment secret, and persistent `AUTH_DB` database with migrations |
+| `better-auth` | You want provider sign-in hosted by Artifacts on Cloudflare or your own infrastructure | Provider application, admission rule, deployment secret, and persistent `AUTH_DB` database with migrations |
 | `access` | Cloudflare Access protects your deployment | Access application, user policy, managed OAuth for MCP, `ACCESS_TEAM_DOMAIN`, and `ACCESS_AUD` |
 
 The checked-in Wrangler configuration defaults to `access`. Set `AUTH_MODE`
@@ -112,8 +112,8 @@ registration is disabled.
 ## Set up Better Auth
 
 The following commands run from the repository root for a Cloudflare deployment.
-For celld, use the same provider and admission settings, with the runtime-specific
-database and deployment steps in [Configure celld](#configure-celld).
+On self-hosted servers, use the same provider and admission settings
+and follow the [workerd database and deployment steps](#configure-workerd).
 
 ### 1. Choose the public origin and who can sign in
 
@@ -281,7 +281,9 @@ configuration, database migrations, or access to your library.
 
 ### Local Better Auth development
 
-Keep the `AUTH_DB` binding above and apply migrations to workerd's local database:
+For `bun run dev:cloudflare`, keep the `AUTH_DB` binding above and apply
+migrations to Wrangler's local development database. The standalone
+[workerd host](#configure-workerd) uses a separate store.
 
 ```sh
 bun x wrangler d1 migrations apply AUTH_DB --local
@@ -334,36 +336,124 @@ OAuth resolves the client's token at Cloudflare's edge; Artifacts does not valid
 that opaque token itself. An arbitrary bearer token or caller-supplied identity
 header cannot replace the signed assertion.
 
-## Configure celld
+## Configure workerd
 
-Use the [celld deployment guide](celld-deployment.md) for preparing the Worker,
-deploying to bucket storage, and running nodes. Better Auth uses the same public
-origin, providers, secret, and admission rules on celld. Configure a persistent
-`AUTH_DB` D1-compatible binding and apply the checked-in SQL migrations to that
-runtime's database before enabling traffic. Wrangler's `--remote` command above
-migrates Cloudflare D1; it does not migrate celld storage.
+Use the [workerd deployment guide](workerd-deployment.md) to prepare a private
+host configuration with `ENVIRONMENT=production`. For Access, put Cloudflare
+Access in front of the deployment and follow [the Access setup](#set-up-cloudflare-access).
+For Better Auth, configure the same public origin, providers, callback URLs,
+deployment secret and admission rules as above. Configure
+[TLS termination](workerd-deployment.md#tls-termination) and use a trusted IP
+header only when your proxy overwrites it. A private provider may also need
+[private service access](workerd-deployment.md#private-service-access).
+Pass secrets through the host environment.
+For example, a deployment using Google or GitHub can add the following
+top-level fields to its configuration.
 
-Generated celld configs carry an `AUTH_DB` binding from `wrangler.jsonc`, but set
-`ENVIRONMENT=local` for development. Set it to `production` in the prepared
-deployment config. `artifacts host` is the loopback development host; it does not
-provision a production fleet or configure provider sign-in for you.
+```json
+{
+  "secrets": {
+    "required": ["BETTER_AUTH_SECRET", "BETTER_AUTH_SOCIAL_PROVIDERS"]
+  },
+  "d1_databases": [
+    { "binding": "AUTH_DB", "database_id": "artifacts-auth" }
+  ]
+}
+```
 
-Access mode requires Cloudflare Access in front of celld and a verified assertion
-on protected requests. A different reverse proxy does not automatically supply
-that credential. For Better Auth, set `BETTER_AUTH_TRUSTED_IP_HEADER` only to a
-header your trusted proxy replaces. Otherwise omit it; auth requests share a
-per-path rate-limit bucket instead of trusting caller-supplied IP headers.
+Supply the provider setting as a JSON string. For OIDC replace or supplement
+`BETTER_AUTH_SOCIAL_PROVIDERS` with `BETTER_AUTH_OIDC_PROVIDERS`. Keep the
+database ID stable. Changing it can select an empty database.
 
-Keep the prepared project's `migrations_dir` inside that project and copy
-`cloudflare/migrations` there. After deploying the configured Worker and starting
-a node, apply its auth migrations before admitting application traffic. Follow
-the pinned celld runtime's [D1 operations reference](https://github.com/denoland/celld/blob/v0.6.1/docs/README.md#operate-d1-and-kv)
-for the migration command and bucket configuration.
+**If you already use celld,** migrate the original `AUTH_DB` and preserve
+the original provider settings and deployment secret. Follow the
+[local](workerd-migration.md) or [fleet](workerd-fleet-migration.md)
+migration path before allowing sign-in.
 
-`dev:celld` does not apply local auth migrations. celld's migration command targets
-deployed bucket storage, and workerd's local D1 is a separate database. Use the
-[workerd local setup](#local-better-auth-development) for routine auth development;
-the celld auth integration fixture bootstraps its own temporary schema.
+### Initialize a fresh workerd auth database
+
+[Standalone workerd D1](https://github.com/cloudflare/workerd/blob/v1.20261225.1/site/docs-site/content/docs/services/d1.md)
+requires the Worker to apply the schema. Wrangler's local and remote commands
+target different databases. Use this one-time procedure only for an **empty**
+database on a private machine with ingress closed. For a new cluster do it on
+the first instance before starting any others, with the same cluster
+environment and `--cluster-addr` as the serving host.
+
+From the source checkout for this release, create a private temporary directory.
+Copy the checked-in schema there as a text module.
+
+```sh
+mkdir -p -m 700 .artifacts/auth-init
+cp cloudflare/migrations/0001_auth.sql .artifacts/auth-init/schema.txt
+```
+
+Create `.artifacts/auth-init/wrangler.jsonc` using the application's Worker
+name and `AUTH_DB` binding. Match the serving configuration's `ENVIRONMENT`,
+`AUTH_MODE`, `ACCESS_TEAM_DOMAIN` and `DEFAULT_WORKSPACE` exactly, including
+any omitted settings. The host uses these values to identify the installation.
+This example assumes the default workspace and an empty Access team domain.
+
+```json
+{
+  "name": "canvas",
+  "main": "initialize.js",
+  "compatibility_date": "2026-09-06",
+  "vars": {
+    "ENVIRONMENT": "production",
+    "AUTH_MODE": "better-auth",
+    "ACCESS_TEAM_DOMAIN": ""
+  },
+  "d1_databases": [
+    { "binding": "AUTH_DB", "database_id": "artifacts-auth" }
+  ]
+}
+```
+
+Create `.artifacts/auth-init/initialize.js`. The endpoint applies the bundled
+schema only. Keep it disconnected from the public proxy.
+
+```js
+import schema from "./schema.txt";
+
+export default {
+  async fetch(request, env) {
+    const path = new URL(request.url).pathname;
+    if (path === "/health") return new Response("ready");
+    if (path !== "/initialize" || request.method !== "POST") {
+      return new Response("Not found", { status: 404 });
+    }
+    const sql = schema.replace(/^--.*$/gm, "").trim();
+    await env.AUTH_DB.exec(sql);
+    return new Response("Initialized");
+  },
+};
+```
+
+Use the **same state directory** as the planned deployment and a private
+loopback port. The following command starts a standalone bootstrap host.
+
+```sh
+artifacts host --config .artifacts/auth-init/wrangler.jsonc \
+  --state-dir /var/lib/artifacts/server --port 4787
+```
+
+For a new Docker volume, run the same temporary Worker in the Artifacts
+image. Keep the temporary files readable by UID 65532 and use an isolated
+container network with no public ingress.
+
+```sh
+docker run --rm -p 127.0.0.1:4787:4787 -v artifacts-data:/app/.celld \
+  -v "$PWD/.artifacts/auth-init:/init:ro" "$IMAGE" \
+  --config /init/wrangler.jsonc --port 4787
+```
+
+From a second terminal on that machine, run
+`curl --fail -X POST http://127.0.0.1:4787/initialize` once. After it returns
+`Initialized`, stop the temporary host, remove its temporary source files and
+start the real application with its prepared configuration using `--config`
+again, including in Docker. If initialization
+fails, check for partially created tables before retrying. Verify sign-in
+and MCP authorization before opening ingress.
 
 ## Service tokens for unattended clients
 

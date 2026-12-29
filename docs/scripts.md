@@ -38,7 +38,7 @@ Open **Requests** to choose an HTTP method, a path relative to the endpoint URL,
 
 **Schedule** in the More actions menu configures recurring runs and shows run history; each run links to its logs. Under **Settings**, enter a name and value and select **Save secret**; the value field clears after saving. Stored secret values are never loaded into the editor or source history.
 
-These controls are available on Cloudflare, celld, and `artifacts host`. The file-based `artifacts web` gallery previews React artifacts and does not execute servers.
+These controls are available on Cloudflare and self-hosted deployments, including `artifacts host`. The file-based `artifacts web` gallery previews React artifacts and does not execute servers.
 
 ## Server handler
 
@@ -81,7 +81,7 @@ export default {
 } satisfies ExportedHandler<ServerEnv>;
 ```
 
-Do not assume an in-memory global persists between requests or updates. On Cloudflare, each execution is limited to 30 seconds of CPU and 50 subrequests, in addition to the Workers runtime limits. The celld configuration omits these per-request budgets because the pinned celld runtime does not enforce them. Logs retain the latest 100 entries with messages capped at 2 KiB. Secret strings are redacted from captured console output; handlers still control their own response bodies and outbound requests.
+Do not assume an in-memory global persists between requests or updates. On Cloudflare, each execution is limited to 30 seconds of CPU and 50 subrequests, in addition to the Workers runtime limits. Review [workerd deployment](workerd-deployment.md) before relying on a per-request budget on self-hosted servers. Logs retain the latest 100 entries with messages capped at 2 KiB. Secret strings are redacted from captured console output; handlers still control their own response bodies and outbound requests.
 
 A server can also export `class ArtifactServer extends DurableObject` from `cloudflare:workers`, using `this.ctx.storage` and `this.env.secrets`. Both forms use the same database, so existing class-based servers keep their data when rewritten as handlers.
 
@@ -136,7 +136,7 @@ Dependency declarations accept exact npm versions only. The service resolves pac
 
 The compiler currently supports one version of each package. Conflicting transitive requirements and missing required peers produce explicit diagnostics. Browser React, ReactDOM and React Router dependencies use Artifacts' own compatible runtime so hooks do not load a second React. Packages must support the browser or Workers environment; native addons and packages requiring a Node process are unsupported. Source archives contain up to 64 helper files (1 MiB total) and up to 64 resolved packages with a dependency lock bounded to 4,096 files and 8 MiB. The entrypoint remains limited to 256 KiB.
 
-Hosted Cloudflare and celld deployments use the same project contract. Local artifact CLI and MCP also persist the project beside the artifact and carry its files and dependency snapshot through history and remix. Use `artifacts write NAME --file SOURCE --project PROJECT_JSON`, where the JSON contains files and exact dependency declarations, or pass `project` to local MCP `artifact_write`. Source-only local writes preserve the project; update helpers by replacing `project.files`. Servers and the legacy script tools remain hosted-only.
+Cloudflare and workerd deployments use the same project contract. Local artifact CLI and MCP also persist the project beside the artifact and carry its files and dependency snapshot through history and remix. Use `artifacts write NAME --file SOURCE --project PROJECT_JSON`, where the JSON contains files and exact dependency declarations, or pass `project` to local MCP `artifact_write`. Source-only local writes preserve the project; update helpers by replacing `project.files`. Servers and the legacy script tools remain hosted-only.
 
 Agents can call `artifact_guide` with topic `backend` to retrieve the server contract through MCP.
 
@@ -157,11 +157,11 @@ A remix creates a separate artifact and records its immutable source revision as
 
 ## Schedules and execution history
 
-Hosted Cloudflare and celld servers can schedule artifact servers, including endpoints and legacy scripts, with native Durable Object alarms. Configure **Schedule** in the gallery, or call `artifact_schedule` with `name` and `action: "set"`. Supply exactly one of `interval_seconds` (at least 60) or a five-field `cron` expression. Cron accepts an IANA `timezone`, defaulting to `UTC`. Supply a relative HTTP `request` (path, method, headers, optional base64 body); the default is GET `/`.
+Cloudflare and workerd servers can schedule artifact servers, including endpoints and legacy scripts, with native Durable Object alarms. Configure **Schedule** in the gallery, or call `artifact_schedule` with `name` and `action: "set"`. Supply exactly one of `interval_seconds` (at least 60) or a five-field `cron` expression. Cron accepts an IANA `timezone`, defaulting to `UTC`. Supply a relative HTTP `request` (path, method, headers, optional base64 body); the default is GET `/`.
 
 Use `action: "get"`, `"pause"`, `"resume"`, or `"run_now"` to inspect or control the schedule. Run-now executes the saved request, including while paused. Each artifact has one schedule. Removing an artifact's server pauses its schedule. The local filesystem CLI/stdio runtime does not execute backends or run a scheduler; use `artifacts server` for local scheduled execution.
 
-Schedules execute the latest validated revision, not an invalid draft or a historical preview. An occurrence is durably claimed before calling user code; missed intervals are skipped rather than accumulated. Failures and uncertain interrupted invocations are not automatically replayed. Application handlers should make repeated writes idempotent when that matters. A local celld server must be running for alarms to execute.
+Schedules execute the latest validated revision, not an invalid draft or a historical preview. An occurrence is durably claimed before calling user code; missed intervals are skipped rather than accumulated. Failures and uncertain interrupted invocations are not automatically replayed. Application handlers should make repeated writes idempotent when that matters. The local host must be running for alarms to execute.
 
 `artifact_runs` exposes the latest 100 of up to 1,000 retained executions: revision, trigger, start/end times, duration, HTTP status and outcome. The gallery's **Run history** shows the same records. These records live in host-owned SQLite, separate from the user handler's database, and survive code updates and source restores. An `interrupted` record means completion is unknown and side effects may already have occurred.
 

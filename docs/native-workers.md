@@ -74,17 +74,17 @@ Auth is enforced in a separate trusted gateway Worker with a service binding to 
 
 The gateway and host proxy retain native HTTP streaming and Cloudflare WebSocket upgrades. Cloudflare account configuration is fixed for an app; changing the account variable blocks reconciliation so an accidental configuration change cannot silently relocate data.
 
-### celld-local
+### workerd-local
 
-Set controller variables `NATIVE_CELLD_OPERATOR_URL` and `NATIVE_CELLD_TRUSTED_APPS=true`, and controller secret `NATIVE_CELLD_OPERATOR_TOKEN`. Start the separate [local operator](native-worker-operator.md) with the same credential. The URL must be HTTPS, or loopback HTTP when both services run on the same machine; include no path, query or embedded credentials. The operator's origin is fixed for an existing app. Moving to another machine requires an explicit storage-transfer operation outside this delivery.
+Set controller variables `NATIVE_WORKERD_OPERATOR_URL` and `NATIVE_WORKERD_TRUSTED_APPS=true`, and controller secret `NATIVE_WORKERD_OPERATOR_TOKEN`. Start the separate [local operator](native-worker-operator.md) with the same credential. The URL must be HTTPS, or loopback HTTP when both services run on the same machine; include no path, query or embedded credentials. The operator's origin is fixed for an existing app. Moving to another machine requires an explicit storage-transfer operation outside this delivery.
 
-This provider uses pinned celld 0.6.1 and accepts trusted applications only. celld does not offer hostile multitenant isolation. Each app uses one supervised loopback process and a stable persistent store. The operator stages changes, stops the old runtime, restarts against retained storage and checks celld runtime readiness without invoking the app handler. Updates can cause brief downtime. Failed startup reinstalls previous code/configuration while retaining current data. The operator rejects WebSocket upgrades with `501`.
+Migration converts saved local provider identities to `workerd-local`. Existing app stores need a [separate operator migration](native-worker-operator.md) in addition to the gallery migration. Use this provider for trusted applications only. Each app has a supervised loopback process and a stable store. The operator stages changes, stops the old runtime and checks readiness before routing requests. Updates can cause brief downtime. Failed startup reinstalls the previous code and configuration while retaining current data. The operator rejects WebSocket upgrades with `501`.
 
-### celld-fleet
+### workerd-fleet
 
-Use the [fleet publisher](native-worker-fleet.md) for an existing bucket-backed celld deployment. It keeps Artifacts as the fleet's default Worker and adds native apps as named service-binding components. Apps use native DO, KV, R2, D1 and queue bindings in the same fleet. Their resource identities survive source updates, host releases and node restarts. Native cron delivery is coordinated by the host and dispatched into each app's own isolate and environment.
+Use the [fleet publisher](native-worker-fleet.md) for bucket-backed deployment. Migration converts saved fleet provider identities to `workerd-fleet`. Follow the [fleet migration guide](workerd-fleet-migration.md) before switching existing data. The workerd publisher coordinates the host and per-app clusters. Apps retain their resource identities across source updates, host releases and node restarts.
 
-Configure `NATIVE_CELLD_FLEET_OPERATOR_URL`, `NATIVE_CELLD_FLEET_OPERATOR_TOKEN` and `NATIVE_CELLD_TRUSTED_APPS=true`. The authenticated publisher must have fleet bucket access and discover the serving nodes. Host releases must go through the same publisher; a plain `celld deploy` of the host would remove its native app service graph. The publisher's endpoint may include a path prefix, uses HTTPS or loopback HTTP, and is fixed for an existing app. Native app requests pass through private library admission and native service bindings. They receive only their declared app bindings, variables and secrets.
+Configure `NATIVE_WORKERD_FLEET_OPERATOR_URL`, `NATIVE_WORKERD_FLEET_OPERATOR_TOKEN` and `NATIVE_WORKERD_TRUSTED_APPS=true`. The authenticated publisher must have fleet bucket access and discover the serving nodes. Use the same publisher for host releases. The publisher's endpoint may include a path prefix, uses HTTPS or loopback HTTP, and is fixed for an existing app. Native app requests pass through private library admission and the configured fleet routing layer. They receive only their declared app bindings, variables and secrets.
 
 ## Recovery and restoration
 
@@ -98,4 +98,4 @@ Providers cannot change on an existing app. Destructive storage deletion, cross-
 
 ## Validation
 
-`bun test cloudflare/native-worker/cloudflare.test.ts` validates Cloudflare API payloads, ambiguous-creation recovery, ingress failure handling and the real workerd gateway boundary. `NATIVE_WORKER_CELLD=1 bun test cloudflare/native-worker.test.ts scripts/native-worker/operator.test.ts --timeout 180000` exercises authenticated management and native execution against disposable celld 0.6.1 storage. Cloudflare API tests use controlled API responses; they do not claim deployment to a live Cloudflare account.
+`bun test cloudflare/native-worker/cloudflare.test.ts` validates Cloudflare API payloads, ambiguous-creation recovery, ingress failure handling and the real workerd gateway boundary. `NATIVE_WORKER_INTEGRATION=1 bun test cloudflare/native-worker.test.ts scripts/native-worker/operator.test.ts --timeout 180000` exercises authenticated management and native execution against disposable workerd storage. Cloudflare API tests use controlled API responses; they do not claim deployment to a live Cloudflare account.

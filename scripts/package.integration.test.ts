@@ -1,9 +1,11 @@
+import { readyUrl } from "./cli-readiness";
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 const root = join(import.meta.dir, "..");
+const nativeIntegration = process.env.WORKERD_PACKAGE_INTEGRATION === "1";
 
 async function execute(command: string[], cwd: string, env: Record<string, string | undefined>) {
   const child = Bun.spawn(command, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
@@ -43,7 +45,7 @@ async function startNativeServer(
     for await (const chunk of child.stderr) errors.push(new TextDecoder().decode(chunk));
   })();
   try {
-    return { child, url: await readyUrl(child, 180_000), errors, stderr };
+    return { child, url: await readyUrl(child.stdout, 180_000), errors, stderr };
   } catch (error) {
     child.kill();
     await child.exited;
@@ -70,34 +72,6 @@ async function stopNativeServer(server: Awaited<ReturnType<typeof startNativeSer
   if (code !== 0) throw new Error(`installed native server exited ${code}\n${server.errors.join("")}`);
 }
 
-async function readyUrl(child: ReturnType<typeof Bun.spawn>, timeoutMilliseconds = 15_000): Promise<string> {
-  if (!(child.stdout instanceof ReadableStream)) throw new Error("gallery stdout is unavailable");
-  const reader = child.stdout.getReader();
-  const decoder = new TextDecoder();
-  let output = "";
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const ready = (async () => {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error(`gallery exited before listening:\n${output}`);
-      output += decoder.decode(chunk.value, { stream: true });
-      try {
-        const result = JSON.parse(output) as { ok?: boolean; url?: string };
-        if (result.ok && result.url) return result.url;
-      } catch { /* Wait for the complete, pretty-printed startup object. */ }
-    }
-  })();
-  try {
-    return await Promise.race([
-      ready,
-      new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("server startup timed out")), timeoutMilliseconds); }),
-    ]);
-  } finally {
-    clearTimeout(timeout);
-    reader.releaseLock();
-  }
-}
-
 test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout", async () => {
   const temporary = mkdtempSync(join(tmpdir(), "sidequery-artifacts-package-"));
   const archiveDirectory = join(temporary, "archive");
@@ -117,6 +91,7 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
     XDG_DATA_HOME: join(temporary, "data"),
     BUN_INSTALL_CACHE_DIR: join(temporary, "bun-cache"),
     ARTIFACTS_DATA_HOME: join(temporary, "artifact-data"),
+    ARTIFACTS_BUNDLED_WORKERD: process.env.WORKERD_BIN,
     HERDR_PLUGIN_STATE_DIR: join(temporary, "herdr-state"),
   };
   let gallery: ReturnType<typeof Bun.spawn> | undefined;
@@ -131,12 +106,15 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
       ], root, isolatedEnv);
     }
     const listing = await run(["tar", "-tzf", archive], root, isolatedEnv);
-    expect(listing.stdout).toContain("package/dist/celld/wrangler.jsonc");
+    expect(listing.stdout).toContain("package/dist/host/wrangler.jsonc");
     expect(listing.stdout).toContain("package/dist/worker-app/worker.js");
     expect(listing.stdout).toContain("package/dist/cloudflare/assets/index.html");
     expect(listing.stdout).toContain("package/docs/daemon.md");
     expect(listing.stdout).toContain("package/docs/releasing.md");
     expect(listing.stdout).toContain("package/src/cli.ts");
+    for (const name of ["managed-runtime", "workerd-runtime", "workerd-config", "data-root"]) {
+      expect(listing.stdout).toContain(`package/src/local/${name}.ts`);
+    }
     expect(listing.stdout).not.toMatch(/\.test\.[cm]?[jt]sx?$/m);
     expect(listing.stdout).toContain("package/scripts/native-worker/operator.ts");
     expect(listing.stdout).toContain("package/cloudflare/native-worker/manifest.ts");
@@ -191,7 +169,7 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
       stdout: "pipe",
       stderr: "pipe",
     });
-    const url = await readyUrl(gallery);
+    const url = await readyUrl(gallery.stdout);
     expect((await fetch(url)).status).toBe(200);
     const galleryData = await (await fetch(`${url}/api/gallery`)).json() as { artifacts: { name: string }[] };
     expect(galleryData.artifacts.some(artifact => artifact.name === "package-smoke")).toBe(true);
@@ -243,27 +221,14 @@ try {
     const pluginConfig = JSON.parse(await Bun.file(join(pluginDirectory, "mcp.json")).text());
     expect(pluginConfig.mcpServers.artifacts.args.slice(-2)).toEqual(["--dir", artifacts]);
 
-    if (process.env.CELLD_PACKAGE_INTEGRATION === "1") {
-      const target = process.platform === "darwin" && process.arch === "arm64"
-        ? "aarch64-apple-darwin"
-        : process.platform === "linux" && process.arch === "arm64"
-          ? "aarch64-unknown-linux-gnu"
-          : process.platform === "linux" && process.arch === "x64"
-            ? "x86_64-unknown-linux-gnu"
-            : undefined;
-      if (!target) throw new Error(`CELLD_PACKAGE_INTEGRATION is unsupported on ${process.platform}/${process.arch}`);
-      if (process.env.CELLD_BIN) {
-        const managedBinary = join(isolatedEnv.ARTIFACTS_DATA_HOME, "runtimes", "celld", "0.6.1", target, "celld");
-        mkdirSync(dirname(managedBinary), { recursive: true });
-        copyFileSync(process.env.CELLD_BIN, managedBinary);
-        chmodSync(managedBinary, 0o700);
-      }
-
+    if (nativeIntegration) {
       await run([process.execPath, "-e", `
-        import { CelldOperator } from "./node_modules/@sidequery/artifacts/scripts/native-worker/operator.ts";
+        import { LocalWorkerOperator } from "./node_modules/@sidequery/artifacts/scripts/native-worker/operator.ts";
+        import { ensureWorkerdRuntime } from "./node_modules/@sidequery/artifacts/src/local/workerd-runtime.ts";
         import { createHash, randomUUID } from "node:crypto";
         const token = "installed-operator-fixture-with-32-characters";
-        const operator = new CelldOperator({ root: ${JSON.stringify(join(temporary, "operator"))}, token });
+        const binary = await ensureWorkerdRuntime({ dataRoot: process.env.ARTIFACTS_DATA_HOME });
+        const operator = new LocalWorkerOperator({ root: ${JSON.stringify(join(temporary, "operator"))}, token, binary });
         try {
           await operator.start();
           const server = operator.serve({ port: 0 });
@@ -325,7 +290,7 @@ try {
           artifact, "server", "--port", String(reservePort()), "--state-dir", stateDir,
         ], consumer, isolatedEnv);
         expect(locked.code).not.toBe(0);
-        expect(locked.stderr).toContain("already using");
+        expect(locked.stderr).toContain(`Cannot lock ${stateDir}`);
         const incremented = JSON.parse((await run([
           process.execPath, "run", httpSmoke, first.url, "write",
         ], clientDirectory, isolatedEnv)).stdout);
@@ -348,4 +313,4 @@ try {
     if (gallery) { gallery.kill(); await gallery.exited; }
     rmSync(temporary, { recursive: true, force: true });
   }
-}, { timeout: process.env.CELLD_PACKAGE_INTEGRATION === "1" ? 360_000 : 120_000 });
+}, { timeout: nativeIntegration ? 360_000 : 120_000 });

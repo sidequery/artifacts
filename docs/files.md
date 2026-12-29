@@ -6,7 +6,7 @@ readable through the public app; public viewers cannot upload or delete them.
 
 ## Upload and download from an app
 
-Hosted artifacts and the managed local celld server support persistent files without
+Hosted artifacts and the managed local server support persistent files without
 requiring artifacts server code. Import `artifactFiles` from `sidequery/artifacts`:
 
 ```tsx
@@ -59,15 +59,17 @@ MCP views ask the chat host to open the download link. The host may decline it.
 ## Deployment
 
 The canonical Wrangler configuration binds `FILES` to the `canvas-files` R2 bucket
-and adds the SQLite `ArtifactFiles` Durable Object (`FILE_BACKENDS`). Create the R2
-bucket before deploying (`bun x wrangler r2 bucket create canvas-files`), or change
+and adds the SQLite `CanvasFiles` Durable Object (`FILE_BACKENDS`). On Cloudflare,
+create the R2 bucket before deploying (`bun x wrangler r2 bucket create canvas-files`), or change
 the bucket name to a deployment-owned bucket. The `v4` Durable Object migration
 creates the supervisor class; it does not alter existing artifact databases.
 
-With celld, the same `r2_buckets` binding uses the runtime's object store. Local
-`artifacts server` persists files under its existing `.celld/dev` state directory;
-no R2 account or credentials are required for local use. Generated `ArtifactServer`
-isolates do not receive the bucket or transfer credentials.
+On a standalone workerd host the R2 binding stores files in the host's local
+data directory. In a cluster the files live in the cluster bucket. The local
+host needs no Cloudflare account or credentials. To retain files from a
+previous celld installation, [migrate its store](workerd-migration.md) first.
+Generated `ArtifactServer` isolates do not receive the bucket or transfer
+credentials.
 
 MCP file transfers need the deployment origin in the resource's `connectDomains`;
 the server advertises it when file storage is configured. Gallery and standalone

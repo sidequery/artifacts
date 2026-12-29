@@ -2,7 +2,7 @@
 
 Artifacts requires Bun 1.4 or newer. The bun package includes the CLI, its source
 assets used by Bun at runtime, and the prebuilt Worker/assets used by the optional
-local celld server. Consumers do not need Wrangler or a source checkout.
+local host. Consumers do not need Wrangler or a source checkout.
 
 ## GitHub Actions releases
 
@@ -52,10 +52,10 @@ publication verifies the connection. Subsequent releases need a new package vers
    tarball into a separate consumer directory before exercising the CLI, gallery,
    and MCP.
 4. Run the native package check on a supported platform:
-   `CELLD_PACKAGE_INTEGRATION=1 bun run test:package`.
+   `WORKERD_PACKAGE_INTEGRATION=1 bun run test:package`.
 5. Run `bun pm pack --destination /tmp` to build a release tarball. Test that exact
    archive with `ARTIFACTS_PACKAGE_ARCHIVE=/tmp/sidequery-artifacts-VERSION.tgz
-   CELLD_PACKAGE_INTEGRATION=1 bun test scripts/package.integration.test.ts --timeout 360000`.
+   WORKERD_PACKAGE_INTEGRATION=1 bun test scripts/package.integration.test.ts --timeout 360000`.
 6. After release approval and authentication for the `@sidequery` scope,
    publish that tarball with `npm publish /tmp/sidequery-artifacts-VERSION.tgz --access public --ignore-scripts`.
 
@@ -63,30 +63,33 @@ A package build is not a registry publication. CI validates packaging without
 publishing. Never enable a login daemon as an install or publish lifecycle script.
 The user enables it explicitly through the [daemon commands](daemon.md).
 
-## celld upgrades
+## Managed runtime upgrades
 
-The managed runtime is pinned in `src/local/celld-runtime.ts`. For an upgrade, obtain the
-archive SHA-256 values from the upstream release, verify each platform archive,
+The current workerd pin is `v1.20261225.1` in `src/local/workerd-runtime.ts`.
+For an upgrade, obtain the archive SHA-256 values from
+the upstream release, verify each platform archive,
 and compute the decompressed executable hashes before updating the manifest.
-Do not select `latest` dynamically. The cache is keyed by celld version and target;
-existing servers keep their persistent data separately from executable versions.
+Do not select `latest` dynamically. The cache is keyed by runtime, version, and target.
+Keep persistent data separate from executable versions.
 
-Qualify `bun run test:celld` and the installed native package check before changing
-the pin. Include cold start, stored SQL/KV across restart, OAuth compatibility in
-the runtime suite, and daemon lifecycle on supported service managers. The local
-packaged server uses loopback single-user mode; deploying Better Auth remains the
-separate configuration described in [authentication and access](authentication.md).
+Run `bun run test:workerd` and the installed native
+package check before changing the pin. Exercise the [migration and rollback
+path](workerd-migration.md) against disposable data. Include cold start,
+stored SQL/KV across restart, OAuth compatibility and daemon lifecycle on
+supported service managers. A default installation uses loopback single-user
+mode. See [authentication and access](authentication.md#configure-workerd)
+for a Better Auth deployment.
 
-celld v0.6.1 publishes Apple Silicon macOS and glibc Linux arm64/x64 binaries.
-Intel macOS and other targets cannot use this managed native server version.
-The ordinary Bun CLI, stdio MCP, and local file gallery do not download celld.
+The managed host supports Apple Silicon macOS and glibc Linux arm64/x64.
+File-based CLI commands, stdio MCP and the local file gallery do not download
+workerd.
 
 ## Standalone executables
 
 `bun run build:executable` builds a native `dist/binaries/artifacts-PLATFORM-ARCH`
 executable and SHA-256 file on the current supported machine. It embeds the Bun
-runtime, the prepared package, locked production dependencies, celld, and native
-esbuild. Users need no separate Bun, Node, dependency install, or source checkout.
+runtime, the prepared package, locked production dependencies and workerd.
+Users need no separate Bun, Node, dependency install, or source checkout.
 The executable extracts a versioned runtime tree under the Artifacts data directory;
 saved artifacts and server state are separate from that tree.
 

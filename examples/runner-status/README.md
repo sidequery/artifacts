@@ -10,7 +10,7 @@ This is a self-contained opt-in example, not part of the default Artifact instal
 
 The collector holds the GitHub token. The Artifact app Worker holds only the collector URL and a separate collector access token. Browser code receives neither token. The plugin uses an explicit `(subject, authority)` allowlist; its checked-in configuration denies everyone until configured. Artifact backends cannot call plugin functions, so the collector is an application-owned Durable Object rather than an artifact backend.
 
-## Run the self-contained example on celld
+## Run the self-contained example on workerd
 
 From the Artifact repository root:
 
@@ -20,13 +20,15 @@ bun install --frozen-lockfile
 RUNNER_ORG=your-org RUNNER_REPOS=your-org/api,your-org/web bun run example:runner-status
 ```
 
-Open the URL printed by the launcher (default `http://127.0.0.1:4786/runner-status`). It downloads and verifies the pinned celld executable if necessary, builds the example, starts **one native celld process containing both Artifact and its collector**, and creates the private artifact. No existing microapp, specific computer, Tailscale service, or Cloudflare deployment is required. GitHub is the only external data service. Bun and the repository dependencies are needed for building; GitHub CLI is optional when supplying `GITHUB_TOKEN`. Managed celld supports macOS arm64 and glibc Linux arm64/x64.
+Open the URL printed by the launcher (default `http://127.0.0.1:4786/runner-status`). It downloads and verifies the pinned workerd executable if necessary, builds the example, starts **one native workerd process containing both Artifact and its collector**, and creates the private artifact. No existing microapp, specific computer, Tailscale service, or Cloudflare deployment is required. GitHub is the only external data service. Bun and the repository dependencies are needed for building; GitHub CLI is optional when supplying `GITHUB_TOKEN`. Managed workerd supports macOS arm64 and glibc Linux arm64/x64.
 
 The organization and comma-separated repository list are required. Optional settings are `RUNNER_NAME_PREFIX`, `RUNNER_PORT` (default 4786), and `RUNNER_STATE_DIR` (default `.celld/runner-status` relative to the repository). The same state directory preserves the library, edits, history and collector cache across restarts. Use a distinct directory and port for each independent instance. Ctrl-C stops the runtime and its polling. No background/login service is installed.
 
+Existing celld projects must be [migrated offline](../../docs/workerd-migration.md) before startup. Pass the original project directory as `--state-dir` and its `wrangler.jsonc` as `--config` so the collector is included.
+
 The launcher reads `GITHUB_TOKEN` or `GH_TOKEN`, falling back to the normal `gh auth token --hostname github.com` command. The credential needs the GitHub permissions below. It generates a separate collector bearer token; neither token reaches the browser. Runtime configuration containing credentials is stored in the ignored state directory with owner-only directory/file permissions. Keep custom state directories private and out of version control.
 
-The local plugin permits only `{ subject: "local", authority: "local" }` and calls the bundled collector over authenticated loopback HTTP. The entire runtime binds to `127.0.0.1`. The singleton collector starts on the first authorized status request and polls every 45 seconds even when the browser closes, until celld stops. Tabs share its persisted snapshot. Connect an MCP client to `http://127.0.0.1:4786/mcp` to edit the artifact or invoke the same read-only plugin.
+The local plugin permits only `{ subject: "local", authority: "local" }` and calls the bundled collector over authenticated loopback HTTP. The entire runtime binds to `127.0.0.1`. The singleton collector starts on the first authorized status request and polls every 45 seconds even when the browser closes, until workerd stops. Tabs share its persisted snapshot. Connect an MCP client to `http://127.0.0.1:4786/mcp` to edit the artifact or invoke the same read-only plugin.
 
 The following sections describe the optional Cloudflare deployment of the same collector and artifact.
 

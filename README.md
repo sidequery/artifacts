@@ -7,7 +7,7 @@ with persistent SQLite storage, file uploads, secrets, logs, and scheduled runs.
 Build with your coding agent through MCP, then manage source, versions, and
 execution in the browser.
 
-Deploy on **Cloudflare** or run your own servers with **celld**. Keep tools private,
+Deploy on **Cloudflare** or run your own servers with **workerd**. Keep tools private,
 share them with your team, or publish a public URL.
 
 ## What you can build
@@ -40,9 +40,13 @@ Open [localhost:4786](http://127.0.0.1:4786) for the gallery. Connect your agent
 the HTTP MCP endpoint at `http://127.0.0.1:4786/mcp` to create apps and scripts.
 The server runs in the foreground; Ctrl-C stops it.
 
-The first run downloads and verifies a pinned celld binary. Apps and runtime data
-persist on your machine. The bundled runtime supports Apple Silicon macOS and
-glibc Linux on arm64 or x64.
+A new host downloads and verifies workerd v1.20261225.1 on first use. Apps and
+data persist on your machine. The managed runtime supports Apple Silicon macOS
+and glibc Linux on arm64 or x64.
+
+**Upgrading from celld?** Stop the previous host and follow the
+[offline migration guide](docs/workerd-migration.md) before starting this
+release. The host runs only workerd and refuses to open an unmigrated store.
 
 For a persistent installation and a background service:
 
@@ -73,7 +77,7 @@ Open [localhost:4786](http://127.0.0.1:4786). This example runs without sign-in
 and accepts connections from your machine only. See the [Docker guide](docs/docker.md)
 for network access, configuration, backups, and image versions.
 
-### Cloudflare and celld fleets
+### Cloudflare and self-hosted deployments
 
 Configure sign-in before using a network deployment. The
 [authentication guide](docs/authentication.md) covers provider setup, Cloudflare
@@ -83,19 +87,20 @@ Both deployment options run the Artifacts application, including the gallery,
 HTTP MCP server, app backends, scripts, storage, and schedules. You own the
 infrastructure and configure who can sign in.
 
-| | Cloudflare | Your own servers with celld |
+| | Cloudflare | Your own servers with workerd |
 | --- | --- | --- |
-| Run on | Cloudflare Workers and Durable Objects | Machines running celld nodes backed by a supported object store |
+| Run on | Cloudflare Workers and Durable Objects | One machine with local storage or an experimental cluster backed by object storage |
 | Operations | Cloudflare manages the runtime | You manage nodes, TLS, storage, and rollouts |
-| Setup | [Cloudflare deployment](docs/cloudflare.md) | [celld deployment](docs/celld-deployment.md) |
+| Setup | [Cloudflare deployment](docs/cloudflare.md) | [workerd deployment](docs/workerd-deployment.md) |
 
 Cloudflare deployment requires Workers Paid. Production CPU/memory qualification
 is still outstanding; see the deployment guide for current limits.
 
-The local `host` command binds to loopback and uses local development state.
-For a network deployment, follow the celld guide to configure production nodes
-and authentication. The local host command does not provision a fleet or migrate
-its data to one.
+The default `host` command binds to loopback and uses local storage. For network
+access, configure authentication and TLS. Self-hosted Artifacts uses experimental
+workerd features, including Dynamic Workers for user-written backends.
+Review the [deployment requirements](docs/workerd-deployment.md) before
+running code supplied by other people.
 
 Sign in with the system your team already uses: Google, GitHub, Microsoft Entra ID,
 Okta, Auth0, Keycloak, or another OAuth/OIDC provider. Artifacts uses Better Auth,
@@ -180,7 +185,8 @@ Start with the [documentation index](docs/README.md) to find the guide for your 
 - [Portable MCP plugin and host surfaces](docs/mcp-plugin.md)
 - [Host commands and local persistence](docs/daemon.md)
 - [Deploy to Cloudflare](docs/cloudflare.md)
-- [Deploy celld on your own infrastructure](docs/celld-deployment.md)
+- [Deploy workerd on your own infrastructure](docs/workerd-deployment.md)
+- [Migrate existing celld hosts](docs/workerd-migration.md) or [fleets](docs/workerd-fleet-migration.md)
 - [Endpoints, URLs, dependencies, remix, schedules, and legacy scripts](docs/scripts.md)
 - [Native Workers, manifests, providers, and recovery](docs/native-workers.md)
 - [Complete project export and import](docs/project-portability.md)
@@ -209,10 +215,11 @@ bun install --frozen-lockfile
 bun run dev:cloudflare
 ```
 
-This starts the application under local workerd at
-[localhost:4785](http://127.0.0.1:4785). To develop against celld instead, use
-`bun run dev:celld` with celld on your `PATH`; see the
-[runtime setup](docs/cloudflare.md#optional-celld-compatibility).
+This starts the application under Wrangler at
+[localhost:4785](http://127.0.0.1:4785). For the packaged host, run
+`bun run build:package` and `bun run artifacts host`. To develop against
+standalone workerd, use `bun run dev:workerd`. See the
+[self-hosting guide](docs/workerd-deployment.md).
 
 ```sh
 bun run typecheck
@@ -222,7 +229,7 @@ bun run test:cloudflare
 ```
 
 Browser tests require `bun x playwright install chromium`. Additional suites cover
-[MCP Apps and Herdr](docs/local-workspace.md#development-checks), celld
-(`bun run test:celld`), and package installation (`bun run test:package`).
-`e2e/Dockerfile` is the Herdr integration-test environment; the root Dockerfile
-builds the standalone celld image.
+[MCP Apps and Herdr](docs/local-workspace.md#development-checks), standalone workerd
+(`bun run test:workerd`), and package installation
+(`bun run test:package`). `e2e/Dockerfile` is the Herdr integration-test environment.
+The root Dockerfile builds the self-hosted image.

@@ -117,12 +117,18 @@ export default definePlugin({
 ```
 
 Upload it to `plugins/<name>.ts` in that bucket. The object key must match the
-plugin's `name`:
+plugin's `name`. On a self-hosted workerd installation, publish through a
+trusted Worker with the same R2 binding, using
+`env.PLUGINS.put("plugins/warehouse.ts", source)`. Keep the upload operation
+private. In a workerd cluster an authorized publisher can also
+[write directly to the cluster bucket](https://github.com/cloudflare/workerd/blob/v1.20261225.1/site/docs-site/content/docs/services/r2.md)
+under `PREFIX/v1/services/r2/artifacts-plugins/plugins/warehouse.ts`. Use the
+host cluster's actual prefix. On a standalone host, leave workerd's local
+metadata and blob files under runtime control.
+
+On Cloudflare, upload the object with Wrangler.
 
 ```sh
-# celld: writes the fleet bucket directly; no node needs to be running.
-celld r2 put artifacts-plugins plugins/warehouse.ts --path warehouse.plugin.ts --content-type text/plain --bucket s3://<fleet-bucket>
-# Cloudflare
 bun x wrangler r2 object put artifacts-plugins/plugins/warehouse.ts --file warehouse.plugin.ts --remote
 ```
 

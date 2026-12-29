@@ -31,8 +31,11 @@ export function validateFileRequest(value: unknown): asserts value is ArtifactFi
 }
 
 function metadata(object: R2Object): ArtifactFile {
+  // Imported files keep their original upload date across the R2 copy.
+  const original = object.customMetadata?.["artifacts-uploaded"];
+  const uploaded = original && Number.isFinite(Date.parse(original)) ? new Date(original) : object.uploaded;
   return { id: object.key.split("/").at(-1)!, name: object.customMetadata?.name ?? "download",
-    size: object.size, type: object.httpMetadata?.contentType ?? "application/octet-stream", uploaded: object.uploaded.toISOString() };
+    size: object.size, type: object.httpMetadata?.contentType ?? "application/octet-stream", uploaded: uploaded.toISOString() };
 }
 
 function transferHeaders(): Headers {

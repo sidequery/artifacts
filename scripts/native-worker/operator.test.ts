@@ -1,12 +1,19 @@
 import { expect, test } from "bun:test";
+import { Database } from "bun:sqlite";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { classAlias, resourceName, type NativeDeployment } from "../../cloudflare/native-worker/types";
+import { classAlias, resourceName, workerName, type NativeDeployment } from "../../cloudflare/native-worker/types";
 import { parseManifest, planResources } from "../../cloudflare/native-worker/manifest";
-import { CelldOperator, validateDeployment } from "./operator";
-import { ensureCelldRuntime } from "../../src/local/celld-runtime";
+import { LocalWorkerOperator, checkOperatorRoot, validateDeployment, workerdConfig } from "./operator";
+import { ensureWorkerdRuntime } from "../../src/local/workerd-runtime";
+import { migrateNativeOperator, nativeCellIds, splitNativeCells } from "./operator-migration";
+import { celldId } from "../../src/local/host-state";
+
+const native = process.env.NATIVE_WORKER_INTEGRATION === "1";
+const binaryPath = process.env.WORKERD_BIN;
+const runtimeOptions = { binary: binaryPath };
 
 const token = "operator-only-test-token-with-at-least-32-characters";
 const hash = (value: string) => createHash("sha256").update(value).digest("hex");
@@ -36,6 +43,7 @@ export default {
     if (url.pathname.endsWith("/request-info")) return Response.json({ origin: url.origin, pathname: url.pathname, search: url.search, headers: Object.fromEntries(request.headers) });
     if (url.pathname === "/headers") return Response.json({ headers: Object.fromEntries(request.headers), bindings: Object.keys(env).sort(), secret: env.APP_SECRET, operatorToken: process.env.NATIVE_WORKER_OPERATOR_TOKEN ?? null });
     if (url.pathname === "/echo") return new Response(request.body);
+    if (url.pathname === "/restored") return Response.json({ cached: await env.CACHE.get("count"), file: await (await env.FILES.get("count")).text() });
     if (url.pathname === "/queue") { await env.JOBS.send("hello"); return new Response("queued"); }
     if (url.pathname === "/events") return Response.json(await env.CACHE.get("events", "json"));
     const count = await env.COUNTERS.get(env.COUNTERS.idFromName("one")).increment();
@@ -51,6 +59,53 @@ export default {
   return { app, revision: { id: hash(JSON.stringify({ source, manifest, code })), source, manifest, code, created_at: new Date().toISOString() }, resources, secrets: { APP_SECRET: "app-only-secret\nwith literal $value" } };
 }
 
+test("workerd operator refuses legacy, mixed and incomplete roots before resolving a runtime", async () => {
+  const root = await mkdtemp(join(tmpdir(), "native-runtime-"));
+  try {
+    const app = join(root, "apps", randomUUID());
+    const project = join(app, "project");
+    await mkdir(project, { recursive: true });
+    await checkOperatorRoot(root);
+    await writeFile(join(app, "deployment.json"), JSON.stringify({ active: {} }));
+    await expect(checkOperatorRoot(root)).rejects.toThrow("Missing native app state");
+    await mkdir(join(project, ".celld", "dev"), { recursive: true });
+    await expect(checkOperatorRoot(root)).rejects.toThrow("--migrate");
+    await writeFile(join(project, ".celld", "dev", "objects.sqlite3"), "source");
+    const operator = new LocalWorkerOperator({ root, token, binary: join(root, "must-not-execute") });
+    await expect(operator.start()).rejects.toThrow("--migrate");
+    await mkdir(join(project, ".workerd"));
+    await expect(checkOperatorRoot(root)).rejects.toThrow("--migrate");
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("migration refuses to discard pending queue messages", async () => {
+  const root = await mkdtemp(join(tmpdir(), "native-queue-"));
+  try {
+    const { resources } = deployment();
+    const [identity] = [...nativeCellIds(resources).keys()].filter(id => id.startsWith("__Queue:"));
+    const sqlitePath = join(root, "broker.sqlite");
+    const broker = new Database(sqlitePath, { create: true });
+    try {
+      broker.exec("create table __queue_messages(id integer); insert into __queue_messages values(1)");
+      const source = [{ className: "__Queue", id: identity!.slice("__Queue:".length), sqlitePath, facets: [] }];
+      expect(() => splitNativeCells(source, resources)).toThrow("Drain pending native queue messages");
+      broker.exec("delete from __queue_messages");
+      expect(splitNativeCells(source, resources)).toEqual({ cells: [], kv: [] });
+    } finally { broker.close(); }
+  } finally { await rm(root, { recursive: true, force: true }); }
+});
+
+test("workerd keeps stable resource aliases, consumer settings and schedules without operator credentials", () => {
+  const input = deployment();
+  input.revision.manifest.triggers.crons.push("15 4 * * MON");
+  const config = workerdConfig(input);
+  expect(config.no_bundle).toBe(true);
+  expect(config.migrations[0]!.new_sqlite_classes).toEqual([classAlias(input.resources.counter!.id)]);
+  expect(config.triggers.crons).toEqual(["15 4 * * MON"]);
+  expect(config.queues.consumers).toEqual([{ queue: resourceName(input.resources.jobs!.id), max_batch_timeout: 0 }]);
+  expect(config.vars).toEqual({ GREETING: "first" });
+});
+
 test("operator rejects invalid deployment identities and undeclared secrets", () => {
   const input = deployment();
   expect(validateDeployment(input).resources).toEqual(input.resources);
@@ -64,7 +119,7 @@ test("operator rejects invalid deployment identities and undeclared secrets", ()
 
 test("operator requires authentication before parsing input or proxying", async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-operator-auth-"));
-  const operator = new CelldOperator({ root: directory, token });
+  const operator = new LocalWorkerOperator({ root: directory, token });
   try {
     expect((await operator.fetch(new Request("http://operator/deploy", { method: "POST", body: "not json" }))).status).toBe(401);
     expect((await operator.fetch(new Request(`http://operator/apps/${randomUUID()}/`, { headers: { authorization: "Bearer wrong" } }))).status).toBe(401);
@@ -75,7 +130,7 @@ test("operator requires authentication before parsing input or proxying", async 
   } finally { await operator.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("startup crash releases ownership before runtime initialization without admitting a live contender", async () => {
+test.skipIf(!native)("startup crash releases ownership before runtime initialization without admitting a live contender", async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-operator-startup-"));
   const marker = join(directory, "initializing.pid");
   const gate = join(directory, "version-gate");
@@ -84,11 +139,11 @@ test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("startup crash releases own
   const quotedMarker = `'${marker.replaceAll("'", "'\\''")}'`;
   await writeFile(gate, `#!/bin/sh\nprintf '%s' "$$" > ${quotedMarker}\nexec /bin/sleep 60\n`, { mode: 0o700 });
   const interrupted = Bun.spawn([process.execPath, join(import.meta.dir, "operator.ts")], {
-    env: { ...process.env, NATIVE_WORKER_OPERATOR_TOKEN: token, NATIVE_WORKER_OPERATOR_ROOT: directory, CELLD_BIN: gate },
+    env: { ...process.env, NATIVE_WORKER_OPERATOR_TOKEN: token, NATIVE_WORKER_OPERATOR_ROOT: directory, WORKERD_BIN: gate },
     stdin: "ignore", stdout: "ignore", stderr: "ignore",
   });
-  const options = { root: directory, token, binary: process.env.CELLD_BIN };
-  const contender = new CelldOperator(options);
+  const options = { root: directory, token, ...runtimeOptions };
+  const contender = new LocalWorkerOperator(options);
   let gatePid: number | undefined;
   try {
     const deadline = Date.now() + 10_000;
@@ -112,13 +167,13 @@ test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("startup crash releases own
   }
 }, 30_000);
 
-test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("celld operator deploys native resources, retains state on update/restart, and recovers a failed update", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "native-operator-celld-"));
-  const options = { root: directory, token, binary: process.env.CELLD_BIN, startupTimeoutMs: 30_000 };
-  let operator = new CelldOperator(options);
+test.skipIf(!native)("workerd operator deploys native resources, retains state on update/restart, and recovers a failed update", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "native-operator-workerd-"));
+  const options = { root: directory, token, ...runtimeOptions, startupTimeoutMs: 30_000 };
+  let operator = new LocalWorkerOperator(options);
   try {
     await operator.start();
-    const duplicate = new CelldOperator(options);
+    const duplicate = new LocalWorkerOperator(options);
     await expect(duplicate.start()).rejects.toThrow("locked");
     const server = operator.serve({ port: 0 });
     const first = deployment();
@@ -130,6 +185,11 @@ test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("celld operator deploys nat
     expect(await (await call()).json() as Record<string, unknown>).toEqual({ greeting: "first", count: 1, cached: "1", file: "1", rows: 1 });
     const inspected = await (await call("headers", { headers: { cookie: "private-link=secret", "x-forwarded-host": "forged", "x-request-id": "retained" } })).json() as any;
     expect(inspected.headers.authorization).toBeUndefined();
+    // The adapter's private readiness check cannot shadow an authored route.
+    {
+      const routed = await call(".well-known/artifacts/ready", { headers: { "x-artifacts-target-url": "https://app.example/request-info" } });
+      expect(await routed.json() as any).toMatchObject({ pathname: "/request-info" });
+    }
     expect(inspected.headers.cookie).toBeUndefined();
     expect(inspected.headers["x-forwarded-host"]).toBeUndefined();
     expect(inspected.headers["x-request-id"]).toBe("retained");
@@ -201,7 +261,7 @@ test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("celld operator deploys nat
     expect((await stat(join(appDir, "secrets", secretFiles[0]!))).mode & 0o777).toBe(0o600);
     expect((await stat(join(appDir, "project", "wrangler.jsonc"))).mode & 0o777).toBe(0o600);
     await operator.close();
-    operator = new CelldOperator(options);
+    operator = new LocalWorkerOperator(options);
     await operator.start();
     const restarted = operator.serve({ port: 0 });
     const response = await fetch(`${restarted.url.origin}/apps/${first.app}/`, { headers: { authorization: `Bearer ${token}` } });
@@ -209,19 +269,19 @@ test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("celld operator deploys nat
   } finally { await operator.close(); await rm(directory, { recursive: true, force: true }); }
 }, 180_000);
 
-for (const failedStarts of [1, 3]) test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")(`automatic recovery retries ${failedStarts} failed startups within its budget and preserves storage`, async () => {
+for (const failedStarts of [1, 3]) test.skipIf(!native)(`automatic recovery retries ${failedStarts} failed startups within its budget and preserves storage`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-operator-retries-"));
-  const binary = process.env.CELLD_BIN ?? await ensureCelldRuntime({ dataRoot: join(directory, "runtime") });
-  const wrapper = join(directory, "celld-launcher");
+  const binary = binaryPath ?? await ensureWorkerdRuntime({ dataRoot: join(directory, "runtime") });
+  const wrapper = join(directory, "runtime-launcher");
   const failures = join(directory, "remaining-failures");
   const launches = join(directory, "launches");
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   await writeFile(failures, "0");
   await writeFile(launches, "");
-  // Fail actual dev startups before readiness, while passing through version
-  // checks and successful launches to the real celld binary.
+  // Fail actual runtime startups before readiness, while passing through version
+  // checks and successful launches to the real runtime binary.
   await writeFile(wrapper, `#!/bin/sh
-if [ "$1" = dev ]; then
+if [ "$1" = serve ]; then
   printf 'launch\\n' >> ${quote(launches)}
   remaining=$(cat ${quote(failures)})
   if [ "$remaining" -gt 0 ]; then
@@ -231,7 +291,7 @@ if [ "$1" = dev ]; then
 fi
 exec ${quote(binary)} "$@"
 `, { mode: 0o700 });
-  const operator = new CelldOperator({ root: join(directory, "operator"), token, binary: wrapper });
+  const operator = new LocalWorkerOperator({ root: join(directory, "operator"), token, binary: wrapper });
   try {
     await operator.start();
     const server = operator.serve({ port: 0 });
@@ -270,9 +330,9 @@ exec ${quote(binary)} "$@"
   } finally { await operator.close(); await rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
-test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("routing preserves WorkerEntrypoint class fetch context and native queue handlers", async () => {
+test.skipIf(!native)("routing preserves WorkerEntrypoint class fetch context and native queue handlers", async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-operator-entrypoint-"));
-  const operator = new CelldOperator({ root: directory, token, binary: process.env.CELLD_BIN });
+  const operator = new LocalWorkerOperator({ root: directory, token, ...runtimeOptions });
   try {
     await operator.start();
     const server = operator.serve({ port: 0 });
@@ -302,7 +362,7 @@ export default class App extends WorkerEntrypoint {
   } finally { await operator.close(); await rm(directory, { recursive: true, force: true }); }
 }, 60_000);
 
-test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("operator process crash recovers its orphan runtime before reopening retained storage", async () => {
+test.skipIf(!native)("operator process crash recovers its orphan runtime before reopening retained storage", async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-operator-crash-"));
   const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
   const origin = `http://127.0.0.1:${listener.port}`;
@@ -342,6 +402,84 @@ test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("operator process crash rec
     expect((await (await request(`/apps/${input.app}/`)).json() as any).count).toBe(2);
   } finally {
     for (const child of children) if (child.exitCode === null) { child.kill("SIGTERM"); await child.exited; }
+    await rm(directory, { recursive: true, force: true });
+  }
+}, 180_000);
+
+// Only the migration fixture runs an externally supplied celld executable.
+// Recreate a stopped installation without shipping its old operator.
+async function seedLegacyOperator(root: string, app: NativeDeployment) {
+  const dir = join(root, "apps", app.app);
+  const project = join(dir, "project");
+  const secretFile = randomUUID() + ".json";
+  for (const subdir of ["secrets", "revisions", "project"]) await mkdir(join(dir, subdir), { recursive: true });
+  const { secrets, ...saved } = app;
+  await writeFile(join(dir, "secrets", secretFile), JSON.stringify(secrets));
+  await writeFile(join(dir, "revisions", app.revision.id + ".json"), JSON.stringify(app.revision));
+  await writeFile(join(dir, "deployment.json"), JSON.stringify({ active: { ...saved, secretFile }, resources: app.resources }));
+  const { no_bundle: _, ...bindings } = workerdConfig(app);
+  await writeFile(join(project, "wrangler.jsonc"), JSON.stringify({ ...bindings, vars: { ...bindings.vars, ...secrets } }));
+  await writeFile(join(project, "worker.js"), app.revision.code);
+  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
+  const port = listener.port;
+  listener.stop(true);
+  const child = Bun.spawn([process.env.CELLD_BIN!, "dev", project, "--host", "127.0.0.1", "--port", String(port), "--no-watch"], {
+    cwd: project, stdin: "ignore", stdout: "ignore", stderr: "ignore",
+    env: { HOME: root, PATH: process.env.PATH, CELLD_ESBUILD: join(import.meta.dir, "../../node_modules/.bin/esbuild") },
+  });
+  try {
+    const base = "http://127.0.0.1:" + port;
+    const deadline = Date.now() + 45000;
+    while (Date.now() < deadline && child.exitCode === null) {
+      const check = await fetch(base + "/.well-known/celld/health", { signal: AbortSignal.timeout(1000) }).catch(() => undefined);
+      await check?.body?.cancel();
+      if (check?.ok) {
+        expect(await (await fetch(base)).json() as any).toMatchObject({ count: 1, rows: 1 });
+        return;
+      }
+      await Bun.sleep(100);
+    }
+    throw new Error("Could not seed the offline migration fixture");
+  } finally {
+    if (child.exitCode === null) child.kill("SIGTERM");
+    const timeout = setTimeout(() => { if (child.exitCode === null) child.kill("SIGKILL"); }, 45000);
+    try { await child.exited; } finally { clearTimeout(timeout); }
+  }
+}
+
+test.skipIf(!native || !process.env.CELLD_BIN)("migrates a stopped celld operator into a new workerd root and preserves the original", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "native-migration-"));
+  const source = join(directory, "legacy"), target = join(directory, "destination");
+  const fresh = new LocalWorkerOperator({ root: target, token, binary: process.env.WORKERD_BIN });
+  const app = deployment();
+  const invoke = (operator: LocalWorkerOperator, path = "") => operator.fetch(new Request("http://operator/apps/" + app.app + "/" + path, { headers: { authorization: "Bearer " + token } }));
+  try {
+    await seedLegacyOperator(source, app);
+    const lock = new Database(join(source, "operator-lock.sqlite"), { create: true });
+    try {
+      lock.exec("begin exclusive");
+      await expect(migrateNativeOperator(source, target, process.env.WORKERD_BIN, validateDeployment)).rejects.toThrow();
+    } finally { lock.close(); }
+    const legacyPath = join(source, "apps", app.app, "project", ".celld", "dev", "objects.sqlite3");
+    const original = await stat(legacyPath);
+    const alias = classAlias(app.resources.counter!.id);
+    const worker = workerName(app.app);
+    const id = celldId(`cells:v1:${worker.length}:${worker}:${alias}`, "one");
+    const mapping = join(directory, "names.json");
+    await writeFile(mapping, JSON.stringify({ [alias + ":" + id]: "one" }));
+    const convert = Bun.spawn([process.execPath, join(import.meta.dir, "operator.ts"), "--migrate", target, "--names", mapping], {
+      env: { ...process.env, NATIVE_WORKER_OPERATOR_ROOT: source }, stdin: "ignore", stdout: "ignore", stderr: "pipe",
+    });
+    const diagnostics = await new Response(convert.stderr).text();
+    expect(await convert.exited, diagnostics).toBe(0);
+    expect((await stat(legacyPath)).mtimeMs).toBe(original.mtimeMs);
+    await expect(migrateNativeOperator(source, target, process.env.WORKERD_BIN, validateDeployment)).rejects.toThrow("nonexistent");
+    await fresh.start();
+    expect((await (await invoke(fresh, "headers")).json() as any).secret).toBe(app.secrets.APP_SECRET);
+    expect(await (await invoke(fresh, "restored")).json() as any).toEqual({ cached: "1", file: "1" });
+    expect(await (await invoke(fresh)).json() as any).toMatchObject({ count: 2, rows: 2 });
+  } finally {
+    await fresh.close();
     await rm(directory, { recursive: true, force: true });
   }
 }, 180_000);

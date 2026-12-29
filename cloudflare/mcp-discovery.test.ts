@@ -8,14 +8,14 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Miniflare, Response as RuntimeResponse } from "miniflare";
 import { chromium } from "playwright";
-import { CelldOperator } from "../scripts/native-worker/operator";
+import { LocalWorkerOperator } from "../scripts/native-worker/operator";
 import { ARTIFACTS_APP_URI } from "../src/mcp/app-contract";
 
 const integration = process.env.MCP_DISCOVERY_INTEGRATION === "1";
-const native = process.env.NATIVE_WORKER_CELLD === "1";
+const native = process.env.NATIVE_WORKER_INTEGRATION === "1";
 const integrationTest = test.skipIf(!integration);
 let runtime: Miniflare;
-let operator: CelldOperator;
+let operator: LocalWorkerOperator;
 let directory: string;
 let origin: string;
 let client: Client;
@@ -81,11 +81,11 @@ beforeAll(async () => {
   const variables: Record<string, string> = { AUTH_MODE: "access", ACCESS_TEAM_DOMAIN: "compact-fixture.cloudflareaccess.com", ACCESS_AUD: "compact-mcp" };
   if (native) {
     const token = "compact-operator-fixture-token-32-characters";
-    operator = new CelldOperator({ root: join(directory, "operator"), token, binary: process.env.CELLD_BIN });
+    operator = new LocalWorkerOperator({ root: join(directory, "operator"), token, binary: process.env.WORKERD_BIN });
     await operator.start();
-    variables.NATIVE_CELLD_OPERATOR_URL = operator.serve({ port: 0 }).url.origin + "/";
-    variables.NATIVE_CELLD_OPERATOR_TOKEN = token;
-    variables.NATIVE_CELLD_TRUSTED_APPS = "true";
+    variables.NATIVE_WORKERD_OPERATOR_URL = operator.serve({ port: 0 }).url.origin + "/";
+    variables.NATIVE_WORKERD_OPERATOR_TOKEN = token;
+    variables.NATIVE_WORKERD_TRUSTED_APPS = "true";
   }
   const env: Record<string, any> = Object.fromEntries(Object.entries(variables).map(([key, value]) => [key, { type: "text", value }]));
   const exports: Record<string, any> = {};
@@ -220,7 +220,7 @@ integrationTest("one HTTP MCP connection discovers all 54 operations and perform
     await invoke("app_list");
     const source = 'export default { fetch() { return new Response("native-original"); } };';
     const manifest = { main: "worker.ts", compatibility_date: "2026-09-06", vars: {}, secrets: [], bindings: {}, triggers: {} };
-    await invoke("app_write", { name: "compact-native", source, manifest, provider: "celld-local", expected_revision: null });
+    await invoke("app_write", { name: "compact-native", source, manifest, provider: "workerd-local", expected_revision: null });
     const appUrl = `${origin}/apps/compact-native/?workspace=compact`;
     expect(await (await ownerFetch(appUrl)).text()).toBe("native-original");
     const appRead = payload(await invoke("app_read", { name: "compact-native" }));

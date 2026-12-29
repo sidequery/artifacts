@@ -4,7 +4,9 @@ import { mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/prom
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-import { artifactDataRoot, ensureCelldRuntime } from "./celld-runtime";
+import { artifactDataRoot } from "./data-root";
+import { ensureWorkerdRuntime } from "./workerd-runtime";
+import { hostPaths, requireWorkerdState } from "./host-state";
 import { CLI_ENTRY, PLUGIN_ROOT } from "../paths";
 
 export const SERVER_PORT = 4786;
@@ -128,6 +130,12 @@ function serverArguments(input: { execPath: string; cliEntry: string; port: numb
   ];
 }
 
+function embeddedEnvironment() {
+  if (process.env.BUN_BE_BUN !== "1") return [];
+  return ["BUN_BE_BUN", "ARTIFACTS_BUNDLED_WORKERD"]
+    .filter(key => process.env[key]).map(key => [key, process.env[key]!] as const);
+}
+
 export function launchdPlist(input: { execPath: string; cliEntry: string; port: number; paths: ServerDaemonPaths }): string {
   const args = serverArguments(input).map(value => `      <string>${xml(value)}</string>`).join("\n");
   return `<?xml version="1.0" encoding="UTF-8"?>
@@ -144,7 +152,7 @@ ${args}
     <dict>
       <key>ARTIFACTS_DATA_HOME</key>
       <string>${xml(input.paths.dataRoot)}</string>
-${process.env.BUN_BE_BUN === "1" ? `      <key>BUN_BE_BUN</key><string>1</string>\n${process.env.ARTIFACTS_BUNDLED_CELLD ? `      <key>ARTIFACTS_BUNDLED_CELLD</key><string>${xml(process.env.ARTIFACTS_BUNDLED_CELLD)}</string>\n` : ""}` : ""}
+${embeddedEnvironment().map(([key, value]) => `      <key>${key}</key><string>${xml(value)}</string>`).join("\n")}
     </dict>
     <key>RunAtLoad</key>
     <true/>
@@ -177,7 +185,7 @@ After=network.target
 [Service]
 Type=simple
 Environment=${systemdQuote(`ARTIFACTS_DATA_HOME=${input.paths.dataRoot}`)}
-${process.env.BUN_BE_BUN === "1" ? `Environment="BUN_BE_BUN=1"\n${process.env.ARTIFACTS_BUNDLED_CELLD ? `Environment=${systemdQuote(`ARTIFACTS_BUNDLED_CELLD=${process.env.ARTIFACTS_BUNDLED_CELLD}`)}\n` : ""}` : ""}
+${embeddedEnvironment().map(([key, value]) => `Environment=${systemdQuote(key + "=" + value)}`).join("\n")}
 WorkingDirectory=${systemdPathValue(input.paths.dataRoot)}
 ExecStart=:${command}
 Restart=on-failure
@@ -282,10 +290,11 @@ export class ServerDaemonManager {
       }
     });
     this.prepareRuntime = dependencies.prepareRuntime ?? (async dataRoot => {
-      if (!existsSync(join(PLUGIN_ROOT, "dist", "celld", "wrangler.jsonc"))) {
+      if (!existsSync(join(PLUGIN_ROOT, "dist", "host", "wrangler.jsonc"))) {
         throw new Error("Packaged Artifact server assets are missing. From a source checkout, run bun run build:package first.");
       }
-      await ensureCelldRuntime({ dataRoot, notify: message => console.error(message) });
+      await requireWorkerdState(hostPaths(this.paths.stateDir));
+      await ensureWorkerdRuntime({ dataRoot, notify: message => console.error(message) });
     });
   }
 

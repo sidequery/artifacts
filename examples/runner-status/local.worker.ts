@@ -1,7 +1,7 @@
 import artifact from "../../cloudflare/worker";
 import collector, { type Env as CollectorEnv } from "./worker";
 
-export { ArtifactLibrary, ArtifactBackend, ArtifactFiles, CanvasLibrary, CanvasBackend, CanvasFiles, ArtifactLinks, ScriptLibrary, ScriptBackend } from "../../cloudflare/worker";
+export { ArtifactLibrary, ArtifactBackend, ArtifactFiles, CanvasLibrary, CanvasBackend, CanvasFiles, ArtifactLinks, ScriptLibrary, ScriptBackend, NativeApps } from "../../cloudflare/worker";
 export { RunnerStatus } from "./worker";
 
 // One application owns both the Artifact library and the shared polling object.

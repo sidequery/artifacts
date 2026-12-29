@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { artifactDataRoot } from "./celld-runtime";
+import { artifactDataRoot } from "./data-root";
 
 const digest = (bytes: Uint8Array) => createHash("sha256").update(bytes).digest("hex");
 
@@ -22,11 +22,10 @@ export async function extractStandalonePackage(payload: Uint8Array, expectedHash
   try {
     await new Bun.Archive(payload).extract(temporary);
     const root = join(temporary, "package");
-    for (const path of ["src/cli.ts", "package.json", "native/celld", "native/esbuild"]) {
+    for (const path of ["src/cli.ts", "package.json", "native/workerd"]) {
       if (!(await Bun.file(join(root, path)).exists())) throw new Error(`Embedded Canvas package is missing ${path}`);
     }
-    await chmod(join(root, "native/celld"), 0o700);
-    await chmod(join(root, "native/esbuild"), 0o700);
+    await chmod(join(root, "native/workerd"), 0o700);
     await writeFile(join(temporary, "complete"), expectedHash, { mode: 0o600 });
     try { await rename(temporary, destination); }
     catch (error) {
@@ -46,7 +45,7 @@ export async function runStandalone(payload: Uint8Array, expectedHash: string) {
   const child = Bun.spawn([process.execPath, join(root, "src/cli.ts"), ...process.argv.slice(2)], {
     env: {
       ...process.env, BUN_BE_BUN: "1", ARTIFACTS_STANDALONE_EXECUTABLE: process.execPath,
-      ARTIFACTS_BUNDLED_CELLD: join(root, "native/celld"), ARTIFACTS_BUNDLED_ESBUILD: join(root, "native/esbuild"),
+      ARTIFACTS_BUNDLED_WORKERD: join(root, "native/workerd"),
     },
     stdin: "inherit", stdout: "inherit", stderr: "inherit",
   });

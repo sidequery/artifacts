@@ -64,8 +64,7 @@ export function artifactAuthOptions(env: BetterAuthEnvironment, database: NonNul
     emailAndPassword: { enabled: false },
     rateLimit: { enabled: true, storage: "database" },
     advanced: {
-      // Migrations own the schema. celld 0.4.1 rejects the table-valued PRAGMA
-      // queries used by Better Auth's optional startup introspection.
+      // Migrations own the schema.
       database: { validateSchema: false },
       ipAddress: { ipAddressHeaders: env.BETTER_AUTH_TRUSTED_IP_HEADER ? [env.BETTER_AUTH_TRUSTED_IP_HEADER] : [] },
     },
@@ -86,8 +85,7 @@ export function artifactAuthOptions(env: BetterAuthEnvironment, database: NonNul
     },
     plugins: [
       ...(providers.plugins ?? []),
-      // celld 0.4.1's WebCrypto cannot verify Ed25519 (Better Auth's default).
-      // RS256 uses the native signing and verification paths on both runtimes.
+      // Retain the signing algorithm used by existing keys.
       jwt({ jwks: { keyPairConfig: { alg: "RS256" } } }),
       mcp({
         loginPage: "/sign-in", consentPage: "/consent", resource: `${origin}/mcp`,
@@ -106,8 +104,7 @@ export function artifactAuthOptions(env: BetterAuthEnvironment, database: NonNul
 function instantiateAuth(env: BetterAuthEnvironment) { return betterAuth(artifactAuthOptions(env)); }
 export type ArtifactAuth = ReturnType<typeof instantiateAuth>;
 export async function getArtifactAuth(env: BetterAuthEnvironment): Promise<ArtifactAuth> {
-  // Keep router/context state request-local: sharing an instance across
-  // concurrent celld requests can leave its auth handlers waiting forever.
+  // Keep router and context state request-local.
   let auth: ArtifactAuth;
   try { auth = instantiateAuth(env); }
   catch (error) { throw new ArtifactAuthConfigurationError(error instanceof Error ? error.message : "Invalid authentication configuration", { cause: error }); }

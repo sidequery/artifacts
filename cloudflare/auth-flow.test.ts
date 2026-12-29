@@ -11,10 +11,11 @@ import { chromium, type Browser, type BrowserContext, type Page } from "playwrig
 import { createLocalJWKSet, decodeJwt, jwtVerify } from "jose";
 import { symmetricDecrypt } from "better-auth/crypto";
 import { startOidcFixture } from "../e2e/oidc-fixture";
-import { startCelldAuthRuntime } from "../e2e/celld-auth-runtime";
+import { workerdIntegration } from "../e2e/native-runtime";
+import { startNativeAuthRuntime } from "../e2e/workerd-auth-runtime";
 
 let runtime: Miniflare;
-let celldRuntime: Awaited<ReturnType<typeof startCelldAuthRuntime>> | undefined;
+let nativeHost: Awaited<ReturnType<typeof startNativeAuthRuntime>> | undefined;
 let fixture: Awaited<ReturnType<typeof startOidcFixture>>;
 let browser: Browser;
 let origin: string;
@@ -30,13 +31,6 @@ beforeAll(async () => {
   const port = reservation.port!;
   await reservation.stop(true);
   origin = `http://127.0.0.1:${port}`;
-  const modulesRoot = join(import.meta.dir, "../dist/worker-app");
-  const modules: Record<string, { type: "esm" | "wasm" | "text"; contents: string | Uint8Array<ArrayBuffer> }> = {};
-  for (const name of await readdir(modulesRoot)) {
-    if (name.endsWith(".js")) modules[name] = { type: "esm", contents: await readFile(join(modulesRoot, name), "utf8") };
-    if (name.endsWith(".html")) modules[name] = { type: "text", contents: await readFile(join(modulesRoot, name), "utf8") };
-    if (name.endsWith(".wasm")) modules[name] = { type: "wasm", contents: await readFile(join(modulesRoot, name)) };
-  }
   const configuration = {
     AUTH_MODE: "better-auth", ENVIRONMENT: "local", BETTER_AUTH_URL: origin,
     BETTER_AUTH_SECRET: authSecret,
@@ -45,10 +39,17 @@ beforeAll(async () => {
     ARTIFACTS_SERVICE_TOKENS: JSON.stringify({ "integration-bot": createHash("sha256").update(serviceToken).digest("hex") }),
     BETTER_AUTH_OIDC_PROVIDERS: JSON.stringify([{ providerId: "company", discoveryUrl: `${fixture.origin}/.well-known/openid-configuration`, clientId: "artifact-test", clientSecret: "fixture-only-not-real-secret", scopes: ["openid", "profile", "email"], pkce: true }]),
   };
-  if (process.env.CELLD_AUTH_INTEGRATION === "1") {
-    celldRuntime = await startCelldAuthRuntime({ port, bindings: configuration });
+  if (workerdIntegration) {
+    nativeHost = await startNativeAuthRuntime({ port, bindings: configuration });
     browser = await chromium.launch({ headless: true });
     return;
+  }
+  const modulesRoot = join(import.meta.dir, "../dist/worker-app");
+  const modules: Record<string, { type: "esm" | "wasm" | "text"; contents: string | Uint8Array<ArrayBuffer> }> = {};
+  for (const name of await readdir(modulesRoot)) {
+    if (name.endsWith(".js")) modules[name] = { type: "esm", contents: await readFile(join(modulesRoot, name), "utf8") };
+    if (name.endsWith(".html")) modules[name] = { type: "text", contents: await readFile(join(modulesRoot, name), "utf8") };
+    if (name.endsWith(".wasm")) modules[name] = { type: "wasm", contents: await readFile(join(modulesRoot, name)) };
   }
   const bindings = Object.fromEntries(Object.entries(configuration).map(([key, value]) => [key, { type: "text" as const, value }]));
   runtime = new Miniflare({ cf: false, host: "127.0.0.1", port, workers: [{ config: {
@@ -81,7 +82,7 @@ afterAll(async () => {
   await Promise.all(clients.map(client => client.close()));
   await browser?.close();
   await runtime?.dispose();
-  await celldRuntime?.close();
+  await nativeHost?.close();
   await fixture?.close();
 });
 
@@ -153,7 +154,7 @@ async function authorize(context: BrowserContext, user?: string, scope?: string)
     await page.close();
     return provider;
   } catch (error) {
-    throw new Error(`${String(error)}\n${requests.join("\n")}\n${celldRuntime?.logs().split("\n").filter(line => /ERROR|WARN| at |    at /.test(line)).join("\n") ?? ""}`);
+    throw new Error(`${String(error)}\n${requests.join("\n")}\n${nativeHost?.logs().split("\n").filter(line => /ERROR|WARN| at |    at /.test(line)).join("\n") ?? ""}`);
   } finally { await receiver.stop(true); }
 }
 
@@ -167,7 +168,7 @@ function payload(result: Awaited<ReturnType<Client["callTool"]>>) { return JSON.
 
 test("discovery and anonymous surfaces require user login even on loopback", async () => {
   const denied = await fetch(`${origin}/mcp`);
-  expect(denied.status, await denied.text() + (celldRuntime?.logs() ?? "")).toBe(401);
+  expect(denied.status, await denied.text() + (nativeHost?.logs() ?? "")).toBe(401);
   expect(denied.headers.get("www-authenticate")).toContain("resource_metadata=");
   const concurrent = await Promise.all(["/.well-known/oauth-protected-resource/mcp", "/.well-known/oauth-authorization-server/api/auth"].map(async path => {
     const response = await fetch(origin + path, { signal: AbortSignal.timeout(10000) });
@@ -274,7 +275,7 @@ test("real OIDC and MCP OAuth share per-user gallery, source and database bounda
     } catch (error) {
       const frame = bobPage.frameLocator("iframe");
       const body = await frame.locator("body").innerText({ timeout: 500 }).catch(() => "Preview body unavailable");
-      throw new Error(`${String(error)}\nGallery: ${bobPage.url()}\nPreview: ${await bobPage.locator("iframe").getAttribute("src")}\n${body}\n${previewRequests.join("\n")}\n${celldRuntime?.logs().split("\n").filter(line => /ERROR|WARN| at |    at /.test(line)).join("\n") ?? ""}`);
+      throw new Error(`${String(error)}\nGallery: ${bobPage.url()}\nPreview: ${await bobPage.locator("iframe").getAttribute("src")}\n${body}\n${previewRequests.join("\n")}\n${nativeHost?.logs().split("\n").filter(line => /ERROR|WARN| at |    at /.test(line)).join("\n") ?? ""}`);
     }
     // A fresh connection: the preview wait can outlive the server's idle keep-alive socket.
     expect((await aliceContext.request.post(`${origin}/api/artifact/request`, { headers: { Origin: "https://evil.example", Connection: "close" }, data: {} })).status()).toBe(403);

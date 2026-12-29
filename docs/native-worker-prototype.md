@@ -43,22 +43,22 @@ not roll back database contents or schema changes.
 
 ```sh
 bun run test:native-worker
-NATIVE_WORKER_CELLD=1 bun test scripts/native-worker/celld.test.ts --timeout 180000
+NATIVE_WORKER_INTEGRATION=1 bun test scripts/native-worker/operator.test.ts --timeout 180000
 ```
 
-The native smoke test uses the managed celld **0.6.1** executable, or `CELLD_BIN`
-when explicitly supplied. It runs the same bundled fixture under an ordinary
-Wrangler deployment and tests DO HTTP/RPC, KV, R2, D1 and producer-to-consumer queue
-delivery. The workerd controller tests additionally cover cron invocation,
-streaming HTTP, app/secret isolation, resource preservation across class renames,
-binding removal, source restoration, process restart and rejected updates.
+The native operator tests exercise the pinned workerd runtime with
+disposable storage. Set `WORKERD_BIN` to use a previously verified executable.
+The controller tests also cover cron invocation, streaming HTTP, app and
+secret isolation, storage across class renames, binding removal, restoration,
+process restart and rejected updates.
 
 ## Relationship to managed native apps
 
 This standalone proof still uses Miniflare as its development provider. The
 separate [managed native app implementation](native-workers.md) now supplies
 authenticated ownership, immutable revisions, isolated secrets, Cloudflare
-provider reconciliation, a celld-local operator, and gallery/MCP management.
+provider reconciliation, a [local workerd operator](native-worker-operator.md)
+with the `workerd-local` provider ID, and gallery/MCP management.
 Use that path for managed deployment; the CLI in this document remains a
 development proof with caller-supplied identities.
 
@@ -70,7 +70,7 @@ documented in the managed native app guide.
 1. Add a Worker app project kind and immutable source/manifest revisions to the
    existing library, ownership, link and compilation paths. Bind the physical
    identity to authenticated ownership rather than CLI arguments.
-2. Add deployment providers: translate the resource ledger into celld deployments
+2. Add deployment providers: translate the resource ledger into workerd deployments
    or Cloudflare provisioning/upload APIs. Persist provider handles and migration
    progress, and recover partial deployment/provisioning failures. The prototype's
    local serialized controller is not a distributed transaction.

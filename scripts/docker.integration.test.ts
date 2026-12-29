@@ -14,12 +14,13 @@ async function docker(...args: string[]) {
   return stdout.trim();
 }
 
-(image ? test : test.skip)("container compiles apps and preserves backend data across recreation", async () => {
+(image ? test : test.skip)("container compiles apps and preserves workerd writes across recreation", async () => {
   const name = `artifacts-test-${randomUUID()}`;
   const volume = `${name}-data`;
   let running = false;
   async function start() {
     await docker("run", "-d", "--name", name, "--stop-timeout", "60",
+      "--read-only", "--tmpfs", "/tmp",
       "-p", "127.0.0.1::4786", "-v", `${volume}:/app/.celld`, image!);
     running = true;
     const address = await docker("port", name, "4786/tcp");
@@ -44,6 +45,8 @@ async function docker(...args: string[]) {
   try {
     for (const restart of [false, true]) {
       const origin = await start();
+      const processes = await docker("top", name, "-eo", "pid,comm");
+      expect(processes).toMatch(/\bworkerd\b/);
       expect((await fetch(origin)).status).toBe(200);
       const client = new Client({ name: "docker-test", version: "1" });
       try {

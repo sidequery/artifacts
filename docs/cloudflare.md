@@ -169,55 +169,12 @@ See [application schema migrations](app-backends.md#application-schema-migration
 
 See [server capabilities](app-backends.md#server-capabilities).
 
-## Optional celld compatibility
+## Standalone workerd
 
-[celld](https://github.com/denoland/celld) is a Cloudflare-compatible runtime.
-Wrangler/workerd remains the default Cloudflare development path. Artifact also
-targets the pinned celld v0.6.1 with integration tests for the built application, including
-generated `ArtifactServer` execution on raw SQL and KV facets.
-The generated config preserves the `worker_loaders` binding used by celld 0.6.1;
-the removed `CELLD_WORKER_LOADER` environment variable must no longer be set.
-The generated config sets `ARTIFACTS_RUNTIME=celld`, which omits the unsupported
-script CPU and subrequest limits. celld does not enforce these per-script budgets.
-Cloudflare retains the 30,000 ms CPU and 50 subrequest limits by default; do not
-set this variable to `celld` on Cloudflare. See the [upstream compatibility notes](https://github.com/denoland/celld/blob/v0.6.1/docs/cloudflare-compat.md#dynamic-workers).
-
-```sh
-bun run dev:celld
-bun run test:celld
-```
-
-`dev:celld` builds and serves the full application on
-`http://127.0.0.1:4786`. It uses `celld` from `PATH`, or the executable selected
-by `CELLD_BIN`; `CELLD_PORT` changes the port and `CELLD_ESBUILD` selects the
-esbuild executable. Development state persists in the ignored `.celld/dev`
-directory. Seed the counter pair with:
-
-```sh
-ARTIFACTS_MCP_URL=http://127.0.0.1:4786/mcp bun run seed:cloudflare default counter
-```
-
-`test:celld` copies the built bundle and assets into a temporary directory with
-temporary celld state. It exercises the native counter, code updates, gallery
-and browser counter, then restarts celld and verifies SQL/KV data survived.
-It also runs the same signed OIDC fixture and MCP OAuth browser flow as workerd:
-discovery, registration, consent, two-user personal isolation, shared team
-state, provider admission, refresh and sign-out revocation.
-Install Chromium with `bun x playwright install chromium` before running it.
-The worker-bundler patch in this checkout statically imports esbuild's WASM
-module and initializes its browser global before bundler startup.
-Passing the compatibility test does not add D1, R2 or other outer-Worker
-bindings to generated artifact servers: their supported state remains the raw
-Durable Object SQL/KV facets described in [app backends](app-backends.md).
-
-When `AUTH_DB` is present in `wrangler.jsonc`, the generated celld configuration
-carries that D1 binding. The auth integration fixture exercises the checked-in
-Better Auth schema in local D1. The `celld d1 migrations apply` command
-targets deployed bucket storage rather than the local development database, so
-the Artifacts celld integration uses a temporary bootstrap Worker for local schema
-setup. This fixture exercises the complete OAuth/session flow on celld v0.6.1;
-ordinary `dev:celld` does not apply auth migrations automatically. Use
-Wrangler/workerd's local migration command for routine Better Auth development.
+Use `bun run dev:workerd` to run the self-hosted application on port 4786
+with state in `.artifacts/dev`. Run `bun run test:workerd` for the standalone
+integration suite. The standalone host and Wrangler have separate storage. See [workerd deployment](workerd-deployment.md)
+and [Better Auth on workerd](authentication.md#configure-workerd) for setup.
 
 ## Platform references
 

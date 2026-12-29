@@ -7,14 +7,13 @@ import { scriptRuntimeConfig } from "./script-runtime";
 import { ArtifactExecution, type ArtifactActive, type ArtifactClaim, type ArtifactLog, type ArtifactScheduleInput } from "./artifact-execution";
 import { SERVER_LOGGING_MODULE } from "./server-logging";
 
-export type BackendEnv = { LOADER: WorkerLoader; LIBRARIES: DurableObjectNamespace<ArtifactLibrary>; ARTIFACTS_RUNTIME?: string };
+export type BackendEnv = { LOADER: WorkerLoader; LIBRARIES: DurableObjectNamespace<ArtifactLibrary> };
 export const ARTIFACT_HEADER = "x-artifacts-backend";
 const MAX_BODY = 256 * 1024;
 type BackendCode = { code: string; hash: string; version_id?: string; trigger?: "http" | "manual" | "schedule" };
 const RUN_HEADER = "x-artifacts-internal-run";
 declare abstract class ServerFacet extends DurableObject { __artifactsTakeLogs(): ArtifactLog[]; }
-// Old immutable compiled revisions export CanvasServer. Preserve the default
-// Worker object too: celld requires it on the main module. The subclass only
+// Old immutable compiled revisions export CanvasServer. The subclass only
 // tags console output with the run and hands it back to this supervisor.
 const SERVER_WRAPPER = `import { takeLogs, execution } from "./logging.js";
 import * as source from "./source.js";
@@ -156,7 +155,7 @@ export class ArtifactBackend extends DurableObject<BackendEnv> {
     return serializeResponse(await this.execute(input, request, claimedRun), request.method);
   }
 
-  // Native fetch preserves streams on celld, whose generic RPC is data-only.
+  // Use native fetch to preserve streams.
   async fetch(incoming: Request): Promise<Response> {
     const { libraryKey, workspace, name, compiled_id, version_id, original } = JSON.parse(incoming.headers.get(ARTIFACT_HEADER)!);
     const compiled = await this.env.LIBRARIES.getByName(libraryKey).compiled({ workspace, name, id: compiled_id });
@@ -175,7 +174,7 @@ export class ArtifactBackend extends DurableObject<BackendEnv> {
     const run = claimedRun ?? this.execution.start(revision, input.trigger ?? "http");
     try {
       const secrets = await this.ctx.storage.get<Record<string, string>>("secrets") ?? {};
-      const config = scriptRuntimeConfig(this.env.ARTIFACTS_RUNTIME);
+      const config = scriptRuntimeConfig();
       // Identical source owned by different artifacts must not share globals or secrets.
       const key = createHash("sha256").update(JSON.stringify([this.ctx.id.toString(), input.code, secrets, config, SERVER_WRAPPER, SERVER_LOGGING_MODULE])).digest("hex");
       if (this.activeKey !== key) {
