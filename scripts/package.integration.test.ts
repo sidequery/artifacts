@@ -1,3 +1,4 @@
+import { readyUrl } from "./cli-readiness";
 import { expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -44,7 +45,7 @@ async function startNativeServer(
     for await (const chunk of child.stderr) errors.push(new TextDecoder().decode(chunk));
   })();
   try {
-    return { child, url: await readyUrl(child, 180_000), errors, stderr };
+    return { child, url: await readyUrl(child.stdout, 180_000), errors, stderr };
   } catch (error) {
     child.kill();
     await child.exited;
@@ -69,34 +70,6 @@ async function stopNativeServer(server: Awaited<ReturnType<typeof startNativeSer
   const code = await server.child.exited;
   await server.stderr;
   if (code !== 0) throw new Error(`installed native server exited ${code}\n${server.errors.join("")}`);
-}
-
-async function readyUrl(child: ReturnType<typeof Bun.spawn>, timeoutMilliseconds = 15_000): Promise<string> {
-  if (!(child.stdout instanceof ReadableStream)) throw new Error("gallery stdout is unavailable");
-  const reader = child.stdout.getReader();
-  const decoder = new TextDecoder();
-  let output = "";
-  let timeout: ReturnType<typeof setTimeout> | undefined;
-  const ready = (async () => {
-    while (true) {
-      const chunk = await reader.read();
-      if (chunk.done) throw new Error(`gallery exited before listening:\n${output}`);
-      output += decoder.decode(chunk.value, { stream: true });
-      try {
-        const result = JSON.parse(output) as { ok?: boolean; url?: string };
-        if (result.ok && result.url) return result.url;
-      } catch { /* Wait for the complete, pretty-printed startup object. */ }
-    }
-  })();
-  try {
-    return await Promise.race([
-      ready,
-      new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("server startup timed out")), timeoutMilliseconds); }),
-    ]);
-  } finally {
-    clearTimeout(timeout);
-    reader.releaseLock();
-  }
 }
 
 test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout", async () => {
@@ -196,7 +169,7 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
       stdout: "pipe",
       stderr: "pipe",
     });
-    const url = await readyUrl(gallery);
+    const url = await readyUrl(gallery.stdout);
     expect((await fetch(url)).status).toBe(200);
     const galleryData = await (await fetch(`${url}/api/gallery`)).json() as { artifacts: { name: string }[] };
     expect(galleryData.artifacts.some(artifact => artifact.name === "package-smoke")).toBe(true);

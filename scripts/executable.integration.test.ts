@@ -1,3 +1,4 @@
+import { readyUrl } from "./cli-readiness";
 import { expect, test } from "bun:test";
 import { mkdtemp, readdir, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
@@ -45,22 +46,14 @@ test("one executable runs CLI, compiler and MCP without Bun or a source checkout
       env, cwd: directory, stdin: "ignore", stdout: "pipe", stderr: "pipe",
     });
     const stderr = new Response(host.stderr).text();
-    const stdout = new Response(host.stdout).text();
+    const [startup, output] = host.stdout.tee();
+    const stdout = new Response(output).text();
     try {
-      const deadline = Date.now() + 45_000;
-      let ready = false;
-      while (!ready && host.exitCode === null && Date.now() < deadline) {
-        try {
-          const response = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(1000) });
-          await response.body?.cancel();
-          ready = response.ok;
-        } catch { /* Wait for startup. */ }
-        if (!ready) await Bun.sleep(200);
-      }
-      if (!ready) {
-        if (host.exitCode === null) host.kill("SIGTERM");
-        throw new Error(`Embedded host failed readiness: ${await stderr}`);
-      }
+      const origin = await readyUrl(startup, 45_000);
+      expect(origin).toBe(`http://127.0.0.1:${port}`);
+      const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(5000) });
+      await response.body?.cancel();
+      expect(response.ok).toBe(true);
     } finally {
       if (host.exitCode === null) host.kill("SIGTERM");
       expect(await host.exited, await stderr).toBe(0);
