@@ -2,47 +2,26 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { ensureCelldRuntime } from "../src/local/celld-runtime";
+import { nativeRuntime, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
 import { Miniflare } from "miniflare";
 import type { ArtifactHttpResponse } from "../src/httpTypes";
 
 let runtime: Miniflare;
-const native = process.env.CELLD_BACKEND_INTEGRATION === "1";
-let directory = "", binary = "", url = "", logs = "";
-let child: ReturnType<typeof Bun.spawn> | undefined;
+const native = nativeRuntime === "workerd" || process.env.CELLD_BACKEND_INTEGRATION === "1";
+let directory = "", url = "";
+let host: RunningNative | undefined;
 async function startNative() {
-  child = Bun.spawn([binary, "dev", directory, "--host", "127.0.0.1", "--port", new URL(url).port, "--no-watch"], {
-    cwd: directory, env: { ...process.env, CELLD_ESBUILD: join(import.meta.dir, "../node_modules/.bin/esbuild") }, stdout: "pipe", stderr: "pipe",
-  });
-  for (const stream of [child.stdout, child.stderr]) if (typeof stream !== "number") void (async () => {
-    for await (const chunk of stream) logs += new TextDecoder().decode(chunk);
-  })();
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline && child.exitCode === null) {
-    try { if ((await fetch(url + "/health")).ok) return; } catch {}
-    await Bun.sleep(100);
-  }
-  throw new Error("celld did not become ready: " + logs);
-}
-async function stopNative() {
-  if (!child || child.exitCode !== null) return;
-  child.kill("SIGINT");
-  const stopped = await Promise.race([child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
-  if (!stopped) { child.kill("SIGKILL"); await child.exited; }
-  child = undefined;
+  host = await startNativeRuntime({ project: directory, port: Number(new URL(url).port), allowLoopbackForTests: true });
 }
 beforeAll(async () => {
   const build = await Bun.build({ entrypoints: [new URL("./backend-test-worker.ts", import.meta.url).pathname], target: "browser", format: "esm", external: ["cloudflare:workers", "node:*", "fs", "fs/promises"] });
   if (!build.success) throw new Error(build.logs.join("\n"));
   if (native) {
-    directory = await mkdtemp(join(tmpdir(), "artifact-backend-celld-"));
-    binary = process.env.CELLD_BIN ?? await ensureCelldRuntime({ dataRoot: join(directory, "runtime") });
-    const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-    url = `http://127.0.0.1:${listener.port}`;
-    listener.stop(true);
+    directory = await mkdtemp(join(tmpdir(), "artifact-backend-native-"));
+    url = `http://127.0.0.1:${reservePort()}`;
     await Bun.write(join(directory, "worker.js"), await build.outputs[0]!.text());
     await Bun.write(join(directory, "wrangler.jsonc"), JSON.stringify({ name: "backend-test", main: "worker.js", compatibility_date: "2026-09-06", compatibility_flags: ["nodejs_compat"],
-      vars: { ARTIFACTS_RUNTIME: "celld" },
+      vars: { ARTIFACTS_RUNTIME: nativeRuntime },
       durable_objects: { bindings: [{ name: "BACKENDS", class_name: "ArtifactBackend" }, { name: "LIBRARIES", class_name: "ArtifactLibrary" }] }, migrations: [{ tag: "v1", new_sqlite_classes: ["ArtifactBackend", "ArtifactLibrary"] }],
       worker_loaders: [{ binding: "LOADER" }],
     }));
@@ -57,7 +36,7 @@ beforeAll(async () => {
   }, dev: {} }] });
   await runtime.ready;
 }, 180_000);
-afterAll(async () => { await runtime?.dispose(); await stopNative(); if (directory) await rm(directory, { recursive: true, force: true }); });
+afterAll(async () => { await runtime?.dispose(); await host?.stop(); if (directory) await rm(directory, { recursive: true, force: true }); });
 
 // Already compiled JavaScript, bypassing the source compiler and its export normalization.
 function compiledServer(className: "CanvasServer" | "ArtifactServer") {
@@ -82,7 +61,7 @@ async function invoke(className: "CanvasServer" | "ArtifactServer", method = "GE
     request: { path: "/", method, headers: [] },
   }) });
   const result = await response.json() as ArtifactHttpResponse & { error?: string };
-  if (!response.ok) throw new Error(result.error + (native ? "\n" + logs : ""));
+  if (!response.ok) throw new Error(result.error + (host ? "\n" + host.logs() : ""));
   expect(result.status).toBe(200);
   return JSON.parse(atob(result.body!));
 }
@@ -90,7 +69,7 @@ async function invoke(className: "CanvasServer" | "ArtifactServer", method = "GE
 test("cached CanvasServer revisions and new ArtifactServer revisions share native SQLite and KV state", async () => {
   expect(await invoke("CanvasServer", "POST")).toEqual({ exporter: "CanvasServer", count: 7, retained: "original value" });
   expect(await invoke("ArtifactServer")).toEqual({ exporter: "ArtifactServer", count: 7, retained: "original value" });
-  if (native) { await stopNative(); await startNative(); }
+  if (native) { await host?.stop(); await startNative(); }
   else await runtime.unsafeEvictDurableObject("backend-test", "ArtifactBackend", { name: "existing" });
   expect(await invoke("ArtifactServer")).toEqual({ exporter: "ArtifactServer", count: 7, retained: "original value" });
   expect(await invoke("CanvasServer")).toEqual({ exporter: "CanvasServer", count: 7, retained: "original value" });
@@ -131,7 +110,7 @@ export default { fetch() { return new Response("unused"); } };`;
     expect(await run("alice")).toMatchObject({ external: { authorization: "rotated-token" }, count: 2 });
     expect((await configure("alice", { NEW: "should-not-save", invalid: "x".repeat(4097) })).status).toBe(500);
     expect(await (await dispatch("/secrets?name=alice", { method: "POST", body: "{}" })).json()).toEqual({ ok: true, names: ["TOKEN"] });
-    if (native) { await stopNative(); await startNative(); }
+    if (native) { await host?.stop(); await startNative(); }
     else await runtime.unsafeEvictDurableObject("backend-test", "ArtifactBackend", { name: "alice" });
     expect(await run("alice")).toMatchObject({ external: { authorization: "rotated-token" }, count: 3 });
     await configure("alice", { TOKEN: null });

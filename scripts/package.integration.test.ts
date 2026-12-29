@@ -1,9 +1,10 @@
 import { expect, test } from "bun:test";
-import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 
 const root = join(import.meta.dir, "..");
+const nativeIntegration = process.env.WORKERD_PACKAGE_INTEGRATION === "1" || process.env.CELLD_PACKAGE_INTEGRATION === "1";
 
 async function execute(command: string[], cwd: string, env: Record<string, string | undefined>) {
   const child = Bun.spawn(command, { cwd, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
@@ -117,6 +118,8 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
     XDG_DATA_HOME: join(temporary, "data"),
     BUN_INSTALL_CACHE_DIR: join(temporary, "bun-cache"),
     ARTIFACTS_DATA_HOME: join(temporary, "artifact-data"),
+    ARTIFACTS_BUNDLED_WORKERD: process.env.WORKERD_BIN,
+    ARTIFACTS_BUNDLED_CELLD: process.env.CELLD_BIN,
     HERDR_PLUGIN_STATE_DIR: join(temporary, "herdr-state"),
   };
   let gallery: ReturnType<typeof Bun.spawn> | undefined;
@@ -137,6 +140,9 @@ test("published tarball runs the CLI, gallery, and stdio MCP outside a checkout"
     expect(listing.stdout).toContain("package/docs/daemon.md");
     expect(listing.stdout).toContain("package/docs/releasing.md");
     expect(listing.stdout).toContain("package/src/cli.ts");
+    for (const name of ["managed-runtime", "workerd-runtime", "workerd-config", "celld-runtime"]) {
+      expect(listing.stdout).toContain(`package/src/local/${name}.ts`);
+    }
     expect(listing.stdout).not.toMatch(/\.test\.[cm]?[jt]sx?$/m);
     expect(listing.stdout).toContain("package/scripts/native-worker/operator.ts");
     expect(listing.stdout).toContain("package/cloudflare/native-worker/manifest.ts");
@@ -243,27 +249,14 @@ try {
     const pluginConfig = JSON.parse(await Bun.file(join(pluginDirectory, "mcp.json")).text());
     expect(pluginConfig.mcpServers.artifacts.args.slice(-2)).toEqual(["--dir", artifacts]);
 
-    if (process.env.CELLD_PACKAGE_INTEGRATION === "1") {
-      const target = process.platform === "darwin" && process.arch === "arm64"
-        ? "aarch64-apple-darwin"
-        : process.platform === "linux" && process.arch === "arm64"
-          ? "aarch64-unknown-linux-gnu"
-          : process.platform === "linux" && process.arch === "x64"
-            ? "x86_64-unknown-linux-gnu"
-            : undefined;
-      if (!target) throw new Error(`CELLD_PACKAGE_INTEGRATION is unsupported on ${process.platform}/${process.arch}`);
-      if (process.env.CELLD_BIN) {
-        const managedBinary = join(isolatedEnv.ARTIFACTS_DATA_HOME, "runtimes", "celld", "0.6.1", target, "celld");
-        mkdirSync(dirname(managedBinary), { recursive: true });
-        copyFileSync(process.env.CELLD_BIN, managedBinary);
-        chmodSync(managedBinary, 0o700);
-      }
-
+    if (nativeIntegration) {
       await run([process.execPath, "-e", `
-        import { CelldOperator } from "./node_modules/@sidequery/artifacts/scripts/native-worker/operator.ts";
+        import { LocalWorkerOperator } from "./node_modules/@sidequery/artifacts/scripts/native-worker/operator.ts";
+        import { ensureWorkerdRuntime } from "./node_modules/@sidequery/artifacts/src/local/workerd-runtime.ts";
         import { createHash, randomUUID } from "node:crypto";
         const token = "installed-operator-fixture-with-32-characters";
-        const operator = new CelldOperator({ root: ${JSON.stringify(join(temporary, "operator"))}, token });
+        const binary = await ensureWorkerdRuntime({ dataRoot: process.env.ARTIFACTS_DATA_HOME });
+        const operator = new LocalWorkerOperator({ root: ${JSON.stringify(join(temporary, "operator"))}, token, binary });
         try {
           await operator.start();
           const server = operator.serve({ port: 0 });
@@ -348,4 +341,4 @@ try {
     if (gallery) { gallery.kill(); await gallery.exited; }
     rmSync(temporary, { recursive: true, force: true });
   }
-}, { timeout: process.env.CELLD_PACKAGE_INTEGRATION === "1" ? 360_000 : 120_000 });
+}, { timeout: nativeIntegration ? 360_000 : 120_000 });

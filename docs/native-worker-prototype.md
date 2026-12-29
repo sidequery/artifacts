@@ -58,7 +58,8 @@ binding removal, source restoration, process restart and rejected updates.
 This standalone proof still uses Miniflare as its development provider. The
 separate [managed native app implementation](native-workers.md) now supplies
 authenticated ownership, immutable revisions, isolated secrets, Cloudflare
-provider reconciliation, a celld-local operator, and gallery/MCP management.
+provider reconciliation, a [local workerd operator](native-worker-operator.md)
+with the existing `celld-local` provider ID, and gallery/MCP management.
 Use that path for managed deployment; the CLI in this document remains a
 development proof with caller-supplied identities.
 

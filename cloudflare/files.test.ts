@@ -84,6 +84,19 @@ test("native R2 roundtrips 2 MiB binary data, metadata, UTF-8 attachment names, 
   expect((await transfer(download.path)).status).toBe(404);
 });
 
+test("migrated files report the original upload date on lists and downloads", async () => {
+  const scope = "migrated";
+  const { file, path } = await grant(scope, 1);
+  const bucket = await runtime.getR2Bucket("FILES", "artifact-files-test");
+  const uploaded = "2025-10-09T10:58:56.001Z";
+  await bucket.put(`canvases/${path.split("/")[5]}/${file.id}`, "x", {
+    customMetadata: { name: file.name, "artifacts-uploaded": uploaded },
+  });
+  expect((await list(scope)).files[0]).toMatchObject({ id: file.id, uploaded });
+  const grantInfo = await call<Grant>(scope, { operation: "download", id: file.id });
+  expect(grantInfo.file.uploaded).toBe(uploaded);
+});
+
 test("separate artifact scopes isolate identical filenames and cannot select each other's IDs or grants", async () => {
   const first = await grant("scope-a", 1);
   const second = await grant("scope-b", 1);

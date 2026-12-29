@@ -38,16 +38,27 @@ jobs:
           gzip -d "$RUNNER_TEMP/celld-x86_64-unknown-linux-gnu.gz"
           chmod +x "$RUNNER_TEMP/celld-x86_64-unknown-linux-gnu"
           echo "CELLD_BIN=$RUNNER_TEMP/celld-x86_64-unknown-linux-gnu" >> "$GITHUB_ENV"
-      - run: CELLD_PACKAGE_INTEGRATION=1 bun run test:package:prebuilt
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Resolve pinned workerd and verify both digests
+        run: |
+          binary=$(bun -e 'import { ensureWorkerdRuntime } from "./src/local/workerd-runtime"; console.log(await ensureWorkerdRuntime({dataRoot: process.env.RUNNER_TEMP}))')
+          echo "WORKERD_BIN=$binary" >> "$GITHUB_ENV"
+      - run: WORKERD_PACKAGE_INTEGRATION=1 bun run test:package:prebuilt
+      - run: bun run test:workerd:prebuilt
+      - run: NATIVE_WORKER_WORKERD=1 NATIVE_WORKER_CELLD=1 bun test scripts/native-worker/operator.test.ts cloudflare/native-worker.test.ts --timeout 180000
       - run: bun run test:celld
       - run: NATIVE_WORKER_CELLD=1 bun test scripts/native-worker cloudflare/native-worker.test.ts --timeout 180000
-      - name: Test native Worker apps on a two-node celld fleet
+      - name: Verify two-node celld and workerd fleets and storage migration
         run: |
           docker run --rm -d --name artifacts-fleet-test-s3 -p 127.0.0.1:5117:9000 \
             -e MINIO_ROOT_USER=artifacts-fixture -e MINIO_ROOT_PASSWORD=artifacts-fixture-secret \
             cgr.dev/chainguard/minio:latest server /data --address :9000
           trap 'docker stop artifacts-fleet-test-s3' EXIT
           NATIVE_WORKER_FLEET=1 bun test scripts/native-worker/fleet.test.ts --timeout 240000
+          NATIVE_WORKER_FLEET=1 NATIVE_FLEET_RUNTIME=workerd bun test scripts/native-worker/fleet.test.ts --timeout 300000
+          WORKERD_FLEET_MIGRATION=1 bun test scripts/native-worker/migrate-fleet.test.ts --timeout 180000
       - name: Test the nine-tool MCP connection and inline previews
         run: bun run test:mcp-discovery
 

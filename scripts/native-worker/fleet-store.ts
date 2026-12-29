@@ -35,6 +35,29 @@ export class FleetStore {
   key(key: string) {
     return this.prefix ? `${this.prefix}/${key}` : key;
   }
+  async hasPrefix(prefix: string) {
+    const page = await this.client.send(new ListObjectsV2Command({
+      Bucket: this.bucket, Prefix: this.key(prefix), MaxKeys: 1,
+    }));
+    return !!page.Contents?.length;
+  }
+
+  async putImmutable(key: string, body: Uint8Array) {
+    try {
+      await this.client.send(new HeadObjectCommand({ Bucket: this.bucket, Key: this.key(key) }));
+      return;
+    } catch (error) {
+      if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode !== 404) throw error;
+    }
+    try {
+      await this.client.send(new PutObjectCommand({
+        Bucket: this.bucket, Key: this.key(key), Body: body, IfNoneMatch: "*",
+      }));
+    } catch (error) {
+      // A concurrent publisher put the same content-addressed object.
+      if ((error as { $metadata?: { httpStatusCode?: number } }).$metadata?.httpStatusCode !== 412) throw error;
+    }
+  }
   async read(key: string): Promise<StoredObject | undefined> {
     try {
       const result = await this.client.send(

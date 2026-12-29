@@ -4,7 +4,13 @@ export {ArtifactLinks} from "./links";
 import type {ArtifactLinks} from "./links";
 export class ScriptBackend extends BaseScriptBackend {
   async repeatAlarm() { await this.alarm(); }
-  async due() { const schedule=await this.ctx.storage.get<ScriptSchedule>("schedule"); await this.ctx.storage.put("schedule",{...schedule,next_run_at:Date.now()}); await this.ctx.storage.setAlarm(Date.now()+10); }
+  async due({ delayMs = 10 }: { delayMs?: number } = {}) {
+    const schedule = await this.ctx.storage.get<ScriptSchedule>("schedule");
+    const due = Date.now() + delayMs;
+    await this.ctx.storage.put("schedule", { ...schedule, next_run_at: due });
+    await this.ctx.storage.setAlarm(due);
+    return due;
+  }
 }
 import type { ScriptLibrary } from "./scripts";
 

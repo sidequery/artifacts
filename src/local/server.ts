@@ -1,34 +1,55 @@
 import { Database } from "bun:sqlite";
 import { createRequire } from "node:module";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { mkdir } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { artifactDataRoot, ensureCelldRuntime } from "./celld-runtime";
-import { PLUGIN_ROOT } from "../paths";
+import { checkWorkerdState, hostConfig, hostPaths, lockHost, selectRuntime, type HostSettings } from "./host-state";
+import { ensureWorkerdRuntime } from "./workerd-runtime";
+import { writeWorkerdConfig } from "./workerd-config";
 
-export async function runCelldServer(options: { port?: number; stateDir?: string; signal: AbortSignal; onReady?: (url: string) => void | Promise<void> }): Promise<void> {
+// celld 0.6.1 opens a new SQLite connection for each object-store operation.
+// Keep one idle connection so the last close doesn't checkpoint and recreate
+// the WAL on every heartbeat. Never hold a transaction across operations.
+export function keepObjectStoreOpen(project: string, path = join(project, ".celld", "dev", "objects.sqlite3")): Database | undefined {
+  let store: Database | undefined;
+  try {
+    store = new Database(path, { readwrite: true, create: false });
+    // Opening the file alone doesn't attach to the WAL. Finish a read so
+    // writers can still checkpoint normally, including on shutdown.
+    store.exec("pragma busy_timeout = 1000; pragma synchronous = full; pragma schema_version;");
+    return store;
+  } catch (error) {
+    store?.close();
+    console.warn("Could not keep the celld object store open. Continuing with per-operation connections.", error);
+    return undefined;
+  }
+}
+
+type ServerOptions = HostSettings & {
+  port?: number;
+  signal: AbortSignal;
+  onReady?: (url: string) => void | Promise<void>;
+};
+
+export async function runArtifactServer(options: ServerOptions): Promise<void> {
   const port = options.port ?? 4786;
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error("server --port must be an integer between 1 and 65535");
-  const dataRoot = artifactDataRoot();
-  const project = resolve(options.stateDir ?? join(dataRoot, "server"));
-  let template: Record<string, any>;
-  try { template = JSON.parse(await readFile(join(PLUGIN_ROOT, "dist/celld/wrangler.jsonc"), "utf8")); }
-  catch { throw new Error("Packaged Artifact server assets are missing. From a source checkout, run bun run build:package first."); }
+  const paths = hostPaths(options.stateDir);
+  const { project, container } = paths;
+  const host = container ? "0.0.0.0" : "127.0.0.1";
   await mkdir(project, { recursive: true, mode: 0o700 });
-  // A held SQLite write transaction excludes a second launcher and releases on
-  // process death, so stale PID files cannot prevent recovery after a crash.
-  const lock = new Database(join(project, "server-lock.sqlite"), { create: true });
-  try { lock.exec("begin exclusive"); }
-  catch { lock.close(); throw new Error(`An Artifact server is already using ${project}`); }
+  const release = lockHost(project);
   let child: ReturnType<typeof Bun.spawn> | undefined;
-  let drained: Promise<unknown> | undefined;
+  let store: Database | undefined;
   let stopping: Promise<void> | undefined;
+  let runtime: "celld" | "workerd" = "workerd";
   const stop = (): Promise<void> => {
     if (stopping) return stopping;
-    if (!child || child.exitCode !== null) return Promise.resolve();
+    if (!child || child.exitCode !== null || child.signalCode) return Promise.resolve();
     const running = child;
     stopping = (async () => {
-      running.kill("SIGINT");
-      const timeout = setTimeout(() => { if (running.exitCode === null) running.kill("SIGKILL"); }, 45_000);
+      running.kill(runtime === "celld" ? "SIGINT" : "SIGTERM");
+      const timeout = setTimeout(() => { if (running.exitCode === null && !running.signalCode) running.kill("SIGKILL"); }, 45_000);
       try { await running.exited; } finally { clearTimeout(timeout); }
     })();
     return stopping;
@@ -37,59 +58,63 @@ export async function runCelldServer(options: { port?: number; stateDir?: string
   options.signal.addEventListener("abort", abort);
   try {
     options.signal.throwIfAborted();
-    // Check before a first-use download; celld must own this exact listener.
-    const probe = Bun.listen({ hostname: "127.0.0.1", port, socket: { data() {} } });
+    runtime = await selectRuntime(paths);
+    const probe = Bun.listen({ hostname: host, port, socket: { data() {} } });
     probe.stop(true);
-    const executable = await ensureCelldRuntime({ dataRoot, signal: options.signal, notify: message => console.error(message) });
-    // This directory contains only reproducible package output, never user data.
-    // Removing it prevents deleted assets from a previous version remaining served.
-    await rm(join(project, "dist"), { recursive: true, force: true });
-    for (const directory of ["worker-app", "cloudflare"]) {
-      await cp(join(PLUGIN_ROOT, "dist", directory), join(project, "dist", directory), { recursive: true });
+    const install = { dataRoot: artifactDataRoot(), signal: options.signal, notify: (message: string) => console.error(message) };
+    let command: string[];
+    let cwd = project;
+    const env = { ...process.env };
+    if (runtime === "celld") {
+      if (options.clusterAddr) throw new Error("Cannot join a workerd cluster with local celld state");
+      // Reuse the existing deployment exactly, including any custom worker and
+      // assets. Never overwrite the source's config or bundles during migration.
+      const file = options.config ?? (container ? "/app/wrangler.jsonc" : join(project, "wrangler.jsonc"));
+      const legacy = await hostConfig(paths, file);
+      cwd = dirname(legacy.file);
+      if (cwd !== dirname(paths.legacy)) throw new Error("Legacy Wrangler config must be beside the .celld directory");
+      console.error("Existing celld state detected. Stop the host and run 'artifacts host migrate' to switch to workerd.");
+      const executable = await ensureCelldRuntime(install);
+      env.CELLD_ESBUILD = process.env.ARTIFACTS_BUNDLED_ESBUILD ??
+        createRequire(createRequire(import.meta.url).resolve("esbuild/package.json")).resolve(`@esbuild/${process.platform}-${process.arch}/bin/esbuild`);
+      env.CELLD_LTX_RETENTION_SECS ??= "3600";
+      env.RUST_LOG ??= "warn";
+      command = [executable, "dev", legacy.file, "--host", host, "--port", String(port), "--no-watch", "--logs"];
+    } else {
+      const { config } = await hostConfig(paths, options.config);
+      const mark = await checkWorkerdState(paths, config, options);
+      const executable = await ensureWorkerdRuntime(install);
+      const path = await writeWorkerdConfig({ project, config, dataDir: paths.data, port, host, cluster: !!options.clusterAddr });
+      await mark?.();
+      command = [executable, "serve", "--experimental", path];
+      if (options.clusterAddr) command.push("--cluster-addr", options.clusterAddr);
     }
-    // Keep the project path stable across package versions: celld derives local
-    // node identity from it. Its .celld/dev directory is durable, never replaced.
-    template.main = "dist/worker-app/worker.js";
-    template.assets.directory = "dist/cloudflare/assets";
-    await writeFile(join(project, "wrangler.jsonc"), JSON.stringify(template, null, 2) + "\n");
     options.signal.throwIfAborted();
-    const require = createRequire(import.meta.url);
-    // esbuild/bin/esbuild may be a Node-shebang wrapper. A launchd/systemd
-    // environment need not have Node (or Bun) on PATH; use the installed native
-    // optional dependency directly, resolved from esbuild even when nested.
-    const esbuildRequire = createRequire(require.resolve("esbuild/package.json"));
-    const esbuild = esbuildRequire.resolve(`@esbuild/${process.platform}-${process.arch}/bin/esbuild`);
-    child = Bun.spawn([executable, "dev", project, "--host", "127.0.0.1", "--port", String(port), "--no-watch", "--logs"], {
-      cwd: project,
-      // Each unload and restart of an object stores full copies of its database, so
-      // idle objects stay resident (celld still unloads them under memory pressure).
-      // Retention lets celld delete superseded copies.
-      env: { ...process.env, CELLD_ESBUILD: esbuild,
-        CELLD_LTX_RETENTION_SECS: process.env.CELLD_LTX_RETENTION_SECS ?? "3600", RUST_LOG: process.env.RUST_LOG ?? "warn" },
-      stdin: "ignore", stdout: "pipe", stderr: "pipe",
-    });
-    const forward = async (stream: ReadableStream<Uint8Array> | number | undefined) => {
-      if (!(stream instanceof ReadableStream)) return;
-      for await (const chunk of stream) process.stderr.write(chunk);
-    };
-    drained = Promise.all([forward(child.stdout), forward(child.stderr)]);
+    // Reserve stdout for the CLI readiness JSON, including after rollback.
+    child = Bun.spawn(command, { cwd, env, stdin: "ignore", stdout: process.stderr.fd, stderr: "inherit" });
     const origin = `http://127.0.0.1:${port}`;
     let ready = false;
     const deadline = Date.now() + 45_000;
     while (Date.now() < deadline) {
       options.signal.throwIfAborted();
-      if (child.exitCode !== null) throw new Error(`celld exited during startup (${child.exitCode})`);
-      try { const response = await fetch(`${origin}/health`, { signal: AbortSignal.timeout(500) }); if (response.ok) { ready = true; break; } } catch {}
+      if (child.exitCode !== null || child.signalCode) throw new Error(`${runtime} exited during startup (${child.exitCode ?? child.signalCode})`);
+      try {
+        const response = await fetch(`${origin}/health`, { redirect: "manual", signal: AbortSignal.timeout(500) });
+        await response.body?.cancel();
+        if (response.ok) { ready = true; break; }
+      } catch {}
       await Bun.sleep(100);
     }
-    if (!ready) throw new Error("celld did not become ready within 45 seconds");
+    if (!ready) throw new Error(`${runtime} did not become ready within 45 seconds`);
+    options.signal.throwIfAborted();
+    if (runtime === "celld") store = keepObjectStoreOpen(project, paths.store);
     await options.onReady?.(origin);
     const code = await child.exited;
-    if (code !== 0 && !options.signal.aborted) throw new Error(`celld exited (${code})`);
+    if (code !== 0 && !options.signal.aborted) throw new Error(`${runtime} exited (${code})`);
   } finally {
     options.signal.removeEventListener("abort", abort);
-    await stop();
-    await drained;
-    lock.close();
+    try { await stop(); } finally {
+      try { store?.close(); } finally { release(); }
+    }
   }
 }

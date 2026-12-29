@@ -42,7 +42,7 @@ jobs:
       - name: Test release archive including native server persistence
         env:
           ARTIFACTS_PACKAGE_ARCHIVE: ${{ runner.temp }}/artifacts.tgz
-          CELLD_PACKAGE_INTEGRATION: '1'
+          WORKERD_PACKAGE_INTEGRATION: '1'
         run: bun test scripts/package.integration.test.ts --timeout 360000
       - uses: actions/upload-artifact@v4
         with:

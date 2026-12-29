@@ -10,6 +10,8 @@ import {
 } from "../../src/local/celld-runtime";
 import { celldConfig, validateDeployment } from "./operator";
 import { FleetStore } from "./fleet-store";
+import { WorkerdFleetPublisher } from "./fleet-workerd";
+import { runFleetNode } from "./fleet-node";
 import {
   FLEET_REGISTRY_VAR,
   FLEET_PUBLICATION_VAR,
@@ -43,6 +45,7 @@ type HostConfig = {
   [key: string]: unknown;
 };
 export type FleetOperatorOptions = {
+  runtime?: "celld" | "workerd";
   bucket: string;
   config: string;
   token: string;
@@ -128,6 +131,7 @@ export function fleetHostConfig(
 
 /** A single publisher owns native components and the primary Artifacts graph. */
 export class CelldFleetOperator {
+  private workerd?: WorkerdFleetPublisher;
   private readonly store: FleetStore;
   private readonly tokenHash: Buffer;
   private readonly basePath: string;
@@ -167,6 +171,11 @@ export class CelldFleetOperator {
         dirname(configPath),
         this.host.assets.directory,
       );
+    if (this.options.runtime === "workerd") {
+      this.workerd = new WorkerdFleetPublisher(this.store, this.host, this.options.token,
+        (publication, scope) => this.adoptWorkerd(publication, scope));
+      return;
+    }
     this.binary =
       this.options.binary ??
       (await ensureCelldRuntime({
@@ -191,7 +200,7 @@ export class CelldFleetOperator {
       );
   }
   serve(options: { hostname?: string; port?: number } = {}) {
-    if (!this.binary || this.server)
+    if ((!this.binary && !this.workerd) || this.server)
       throw new Error("Start the fleet operator once before serving");
     this.server = Bun.serve({
       hostname: options.hostname ?? "127.0.0.1",
@@ -231,11 +240,13 @@ export class CelldFleetOperator {
         request.method === "POST"
       ) {
         // The release hook runs before the nodes on a fresh fleet.
-        return Response.json(await this.publishHost(false));
+        return Response.json(await this.publishHost(!!this.workerd && url.searchParams.get("rollout") === "1"));
       }
       return Response.json({ error: "Not found" }, { status: 404 });
-    } catch {
+    } catch (error) {
       // Configuration, compiled modules and platform errors can contain secrets.
+      if (this.workerd && error instanceof Error)
+        console.error("Workerd fleet publication failed", error.name);
       return Response.json(
         { error: "Fleet publication failed; reconciliation is required" },
         { status: 503 },
@@ -355,6 +366,26 @@ export default {
     );
     return this.stage(directory);
   }
+  private async adoptWorkerd(publication: string, scope: "host" | "app") {
+    // Roll one node at a time. A successful response means both the cluster
+    // listener and this publication's application listener are ready.
+    const discovery = this.options.nodeService;
+    const nodes = discovery ? (await resolve4(discovery.hostname)).map(
+      address => `http://${address}:${discovery.port}`,
+    ) : this.options.nodes ?? [];
+    if (!nodes.length) throw new Error("No fleet nodes available");
+    const deadline = Date.now() + (this.options.readinessTimeoutMs ?? 110_000);
+    for (const node of new Set(nodes)) {
+      const response = await fetch(new URL("/adopt", node), {
+        method: "POST", headers: { authorization: `Bearer ${this.options.token}`, "x-artifacts-rollout": scope },
+        body: publication, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())), redirect: "manual",
+      });
+      if (!response.ok || ((await response.json()) as { publication: string }).publication !== publication) {
+        console.error(`Node ${new URL(node).host} rejected adoption of ${publication} (HTTP ${response.status})`);
+        throw new Error("Workerd node did not adopt the complete publication");
+      }
+    }
+  }
   private async ready(publication: string) {
     if (!this.options.nodes?.length && !this.options.nodeService) return;
     const deadline = Date.now() + (this.options.readinessTimeoutMs ?? 90_000);
@@ -418,6 +449,7 @@ export default {
   }
   async publishHost(waitForNodes = true) {
     return this.serial(async () => {
+      if (this.workerd) return this.workerd.publishHost(waitForNodes);
       const current = await this.current();
       const directory = await mkdtemp(join(tmpdir(), "artifacts-fleet-host-"));
       try {
@@ -440,6 +472,7 @@ export default {
       throw new Error("Configure fleet node discovery before deploying apps");
     const deployment = validateDeployment(input);
     return this.serial(async () => {
+      if (this.workerd) return this.workerd.deploy(deployment);
       const current = await this.current();
       const directory = await mkdtemp(join(tmpdir(), "artifacts-fleet-app-"));
       try {
@@ -539,34 +572,42 @@ if (import.meta.main) {
       throw new Error("Fleet host publication failed");
     process.exit(0);
   }
-  const operator = new CelldFleetOperator({
-    bucket: process.env.CELLD_BUCKET ?? "",
-    config: process.env.NATIVE_CELLD_FLEET_CONFIG ?? "/app/wrangler.jsonc",
-    token,
-    binary: process.env.CELLD_BIN,
-    esbuild: process.env.CELLD_ESBUILD,
-    endpoint: process.env.S3_ENDPOINT,
-    region: process.env.AWS_REGION,
-    basePath: process.env.NATIVE_CELLD_FLEET_BASE_PATH,
-    nodes: process.env.NATIVE_CELLD_FLEET_NODES?.split(",").filter(Boolean),
-    ...(process.env.NATIVE_CELLD_FLEET_NODE_SERVICE
-      ? {
-          nodeService: {
-            hostname: process.env.NATIVE_CELLD_FLEET_NODE_SERVICE,
-            port: Number(process.env.NATIVE_CELLD_FLEET_NODE_PORT ?? 4786),
-          },
-        }
-      : {}),
-  });
-  await operator.start();
-  operator.serve({
-    hostname: process.env.NATIVE_CELLD_FLEET_HOST ?? "127.0.0.1",
-    port: Number(process.env.NATIVE_CELLD_FLEET_PORT ?? 4792),
-  });
-  const stop = async () => {
-    await operator.close();
-    process.exit(0);
-  };
-  process.on("SIGTERM", () => void stop());
-  process.on("SIGINT", () => void stop());
+  const runtime = process.env.NATIVE_FLEET_RUNTIME ?? (process.env.WORKERD_CLUSTER_BUCKET ? "workerd" : "celld");
+  if (runtime !== "workerd" && runtime !== "celld") throw new Error("Unknown NATIVE_FLEET_RUNTIME");
+  if (process.argv.includes("--workerd-node")) {
+    if (runtime !== "workerd") throw new Error("Set NATIVE_FLEET_RUNTIME=workerd and WORKERD_CLUSTER_BUCKET");
+    await runFleetNode(token);
+  } else {
+    const operator = new CelldFleetOperator({
+      runtime,
+      bucket: (runtime === "workerd" ? process.env.WORKERD_CLUSTER_BUCKET : process.env.CELLD_BUCKET) ?? "",
+      config: process.env.NATIVE_CELLD_FLEET_CONFIG ?? "/app/wrangler.jsonc",
+      token,
+      binary: process.env.CELLD_BIN,
+      esbuild: process.env.CELLD_ESBUILD,
+      endpoint: runtime === "workerd" ? process.env.AWS_ENDPOINT_URL_S3 || process.env.AWS_ENDPOINT_URL : process.env.S3_ENDPOINT,
+      region: process.env.AWS_REGION,
+      basePath: process.env.NATIVE_CELLD_FLEET_BASE_PATH,
+      nodes: process.env.NATIVE_CELLD_FLEET_NODES?.split(",").filter(Boolean),
+      ...(process.env.NATIVE_CELLD_FLEET_NODE_SERVICE
+        ? {
+            nodeService: {
+              hostname: process.env.NATIVE_CELLD_FLEET_NODE_SERVICE,
+              port: runtime === "workerd" ? Number(process.env.WORKERD_ADMIN_PORT ?? 4793) : Number(process.env.NATIVE_CELLD_FLEET_NODE_PORT ?? 4786),
+            },
+          }
+        : {}),
+    });
+    await operator.start();
+    operator.serve({
+      hostname: process.env.NATIVE_CELLD_FLEET_HOST ?? "127.0.0.1",
+      port: Number(process.env.NATIVE_CELLD_FLEET_PORT ?? 4792),
+    });
+    const stop = async () => {
+      await operator.close();
+      process.exit(0);
+    };
+    process.on("SIGTERM", () => void stop());
+    process.on("SIGINT", () => void stop());
+  }
 }

@@ -4,13 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Miniflare, Response as RuntimeResponse } from "miniflare";
-import { CelldOperator } from "../scripts/native-worker/operator";
+import { LocalWorkerOperator } from "../scripts/native-worker/operator";
 import { legacyUsername } from "./native-worker/urls";
 
-test.skipIf(process.env.NATIVE_WORKER_CELLD !== "1")("authenticated app management retains native resources, isolates owners/secrets and recovers interrupted updates", async () => {
+const workerd = process.env.NATIVE_WORKER_WORKERD === "1";
+test.skipIf(!workerd && process.env.NATIVE_WORKER_CELLD !== "1")("authenticated app management retains native resources, isolates owners/secrets and recovers interrupted updates", async () => {
   const directory = await mkdtemp(join(tmpdir(), "native-controller-"));
   const operatorToken = "operator-fixture-token-with-32-characters";
-  const operator = new CelldOperator({ root: join(directory, "operator"), token: operatorToken, binary: process.env.CELLD_BIN });
+  const operator = new LocalWorkerOperator({ root: join(directory, "operator"), token: operatorToken, runtime: workerd ? "workerd" : "celld", binary: workerd ? process.env.WORKERD_BIN : process.env.CELLD_BIN });
   let runtime: Miniflare | undefined;
   try {
     await operator.start();

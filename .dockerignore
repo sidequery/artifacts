@@ -5,6 +5,10 @@ node_modules
 .DS_Store
 .agents
 .celld
+.workerd
+.workerd.retained-*
+.artifacts-import-*
+workerd.capnp
 .wrangler
 .dev.vars
 .dev.vars.*

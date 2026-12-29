@@ -1,9 +1,10 @@
-# Deploying Artifacts with celld
+# Maintaining an existing celld deployment
 
-Use celld to run Artifacts on infrastructure you manage. For a single-machine
-local installation, start with the [host guide](daemon.md) or [Docker guide](docker.md).
-This page covers operating a deployment backed by object storage, including
-multiple nodes, TLS, persistence, and upgrades.
+New self-hosted installations use [workerd](workerd-deployment.md). This guide
+covers the previous runtime while you prepare an
+[offline local or Docker migration](workerd-migration.md) or a
+[bucket-backed fleet migration](workerd-fleet-migration.md). Keep the original
+data, configuration and runtime together until you have verified the new host.
 
 Connect your existing sign-in service, such as Google, Okta, or a self-hosted
 Keycloak server. Artifacts includes **Better Auth**, the authentication library
@@ -19,7 +20,7 @@ start with [authentication and access](authentication.md#configure-celld).
 
 ## Local persistent host
 
-`artifacts host` (also available as `artifacts server`) runs the packaged app
+For an unmigrated celld project, `artifacts host` (also `artifacts server`) runs the app
 through `celld dev --no-watch`, on loopback with local state. It supports macOS
 arm64 and glibc Linux arm64/x64. Background management uses launchd or systemd
 user services. No network provider is required. See [host commands](daemon.md).
@@ -33,7 +34,7 @@ can contain credentials.
 
 ## Deployed celld nodes
 
-For production or multiple machines, use celld's bucket-backed node mode:
+To maintain a fleet running celld's bucket-backed node mode, follow these steps.
 
 1. Choose a supported object store with conditional writes and consistent reads.
    Upstream qualifies Amazon S3, Cloudflare R2, Google Cloud Storage, Tigris, and

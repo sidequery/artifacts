@@ -2,7 +2,7 @@
 
 Add a TypeScript backend when your React app needs to store data, call an external
 API with a secret, or handle HTTP requests. Backends run with the full Artifacts
-application on Cloudflare or celld, including the local `artifacts host`.
+application on Cloudflare, workerd or legacy celld, including `artifacts host`.
 The file-based `artifacts web` preview does not execute backends.
 
 Ask your coding agent to read `artifact_guide` and create an app with a server,
@@ -33,7 +33,7 @@ the artifact's database.
 
 ### Application schema migrations
 
-Artifacts does not provide a migration command or automatic application-schema runner.
+The host migration command transfers existing data. Each app manages its own database schema.
 The sample initializes tables with `create table if not exists`; that does not
 upgrade an existing table. For schema changes, keep a schema version in the artifact
 database, check it during server initialization, and apply pending changes together
@@ -53,8 +53,10 @@ Generated servers do not receive the outer Worker's ordinary bindings. In
 particular, do not assume D1, R2 or custom environment bindings are available.
 The server supports outbound `fetch` and Workers-compatible `node:` imports.
 Persistent application data uses the artifact Durable Object's own SQL/KV storage.
-Cloudflare limits each request to 30 seconds CPU and 50 subrequests; the pinned
-celld runtime does not enforce these per-worker budgets. Console output, request
+Cloudflare limits each request to 30 seconds CPU and 50 subrequests.
+On self-hosted deployments, do not rely on Cloudflare's resource limits.
+Review the [workerd isolation requirements](workerd-deployment.md) before
+accepting code from other users. Console output, request
 summaries and errors are kept as the latest 100 log entries; read them with
 `artifact_logs` or from a run in the gallery's run history. Secret values are
 redacted from captured output.

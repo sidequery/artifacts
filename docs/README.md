@@ -9,6 +9,7 @@ then open [localhost:4786](http://127.0.0.1:4786).
 | I want to… | Guide |
 | --- | --- |
 | Run Artifacts on my machine | [Local host](daemon.md) or [Docker](docker.md) |
+| Upgrade a local or Docker celld installation | [Migrate to workerd](workerd-migration.md) |
 | Sign in and connect my coding agent | [Authentication and MCP](authentication.md#connect-to-an-existing-deployment) |
 | Install the portable agent plugin | [MCP plugin and host surfaces](mcp-plugin.md) |
 | Share with my team or publish a link | [Libraries and URL permissions](authentication.md#library-and-url-permissions) |
@@ -31,7 +32,9 @@ installation.
 
 ## Run Artifacts for a team
 
-Choose [Cloudflare](cloudflare.md) or [your own servers with celld](celld-deployment.md).
+Choose [Cloudflare](cloudflare.md) or [your own servers with workerd](workerd-deployment.md).
+For an existing bucket-backed installation, see [celld operations](celld-deployment.md)
+and [fleet migration](workerd-fleet-migration.md).
 Connect the sign-in service your team already uses, such as Google, Microsoft
 Entra ID, or Okta. Artifacts' built-in authentication library, Better Auth,
 supports a broad range of OAuth/OIDC providers. Cloudflare Access is an alternative

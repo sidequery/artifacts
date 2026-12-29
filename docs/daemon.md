@@ -22,18 +22,25 @@ For a background service, install the package globally with
 | `artifacts host stop` | Stop the service, keeping saved data |
 | `artifacts host install` | Start now and enable startup at login |
 | `artifacts host uninstall` | Stop and remove the service, keeping saved data |
+| `artifacts host migrate --check` | Check a stopped celld installation before migration |
+| `artifacts host migrate` | Import celld storage into workerd while the host is stopped |
+| `artifacts host rollback` | Return a stopped host to its pre-migration celld data |
 
 Background services use launchd on macOS or a systemd user session on Linux.
 On Linux, running before login requires user lingering or a system-level service.
 `artifacts server` is an alias for `artifacts host` and uses the same state.
-See [celld deployment](celld-deployment.md) for running a network deployment.
+See [workerd deployment](workerd-deployment.md) for running a network deployment.
 
 ## Local persistent runtime
 
-The native Artifacts server is optional. It runs the packaged Worker and its
-SQLite/KV state through a pinned celld runtime on `127.0.0.1`. The ordinary
-Artifacts CLI, stdio MCP server, local gallery, and artifact commands do not start
-or download celld.
+New installations run the packaged Worker with workerd v1.20261225.1.
+The file-based CLI, stdio MCP server, and local preview gallery operate
+independently and do not download a Worker runtime.
+
+An existing celld store keeps using celld 0.6.1 until you choose to migrate.
+Stop the service, back up its project, and follow the
+[offline migration guide](workerd-migration.md). Rollback returns to the data
+that celld held at cutover. Later workerd writes stay in the workerd store.
 
 ## Foreground server
 
@@ -47,12 +54,14 @@ The default address is `http://127.0.0.1:4786`. `--port` selects another port.
 The server keeps its project and native state under the Artifacts data directory;
 `--state-dir PATH` overrides that project directory for a foreground run. Press
 Ctrl-C to request a graceful stop. SIGTERM uses the same shutdown path.
+For a custom Worker configuration or a cluster, follow the
+[foreground deployment instructions](workerd-deployment.md).
 
-On first use, Artifacts downloads the pinned celld runtime for a supported platform, verifies
-the pinned archive and executable SHA-256 values, and installs it in the Artifact
-data directory with user-only permissions. This release supports Apple Silicon
-macOS and glibc Linux on arm64 or x64. The ordinary Bun commands do not require this native runtime; `artifacts host`
-reports an explicit error when the native platform is unsupported.
+On first use, the Bun package downloads the selected runtime, verifies the
+archive and executable SHA-256 values, and stores the binary in the Artifacts
+data directory with user-only permissions. Standalone executables already
+include the runtimes. Supported platforms are Apple Silicon macOS and glibc
+Linux on arm64 or x64.
 
 ## Background service
 
@@ -66,7 +75,7 @@ artifacts host stop
 ```
 
 `start` uses launchd on macOS and `systemd --user` on Linux. It first verifies
-the packaged server assets and managed celld executable, then registers the
+the packaged server assets and selected runtime executable, then registers the
 service and waits for owned-process readiness. A manual start does not newly enable
 login startup; an existing login setting is retained. `stop` unloads or stops the current job and waits
 for graceful shutdown. It retains the server project and all SQLite/KV data.
@@ -132,6 +141,17 @@ credentials or other environment variables. The native server binds only to
 loopback. Its state is local application data and is not uploaded or backed up
 automatically.
 
+For a new host the default database and file directory is `server/.workerd`.
+A custom `--state-dir` replaces `server`. Stop the host before backing up or
+restoring the entire project. Include any external configuration and protect
+the backup as sensitive data. Project exports omit databases, uploaded files,
+secrets and schedules.
+
+### Legacy celld storage
+
+Existing celld stores live in `server/.celld/dev`. Keep them intact through
+migration and rollback. The following settings affect celld only.
+
 celld stores full copies of an object's database each time the object is unloaded
 and started again. The host keeps idle objects in memory, so this happens when the
 server restarts or celld unloads objects under memory pressure, not after each idle
@@ -142,13 +162,17 @@ one hour and no longer needed for recovery (`CELLD_LTX_RETENTION_SECS`, default
 Set `CELLD_LTX_RETENTION_SECS=0` to keep every copy; storage then grows with each
 restart.
 
-For bucket-backed production nodes, TLS/authentication boundaries, health checks,
-and graceful rollout guidance, see [celld deployment](celld-deployment.md).
+### Network access
+
+For bucket-backed nodes, TLS, health checks and rollout guidance, see
+[workerd deployment](workerd-deployment.md) or the
+[legacy celld guide](celld-deployment.md).
 
 For a trusted reverse-proxy deployment, set the Worker binding
 `ARTIFACTS_PUBLIC_ORIGIN` to its exact external origin (for example,
 `https://artifacts.example`). Generated artifact/script links, file-transfer URLs,
 and preview transfer policies use that origin. Request authentication and Origin
-checks still use the incoming request; forwarded headers do not override identity
-or the configured origin. Configure this binding in the deployment's Worker
-configuration; it is not a host CLI flag. Without it, URLs use the request origin.
+checks still use the incoming request. If the proxy terminates TLS, follow
+[the trusted proxy instructions](workerd-deployment.md#tls-termination).
+Configure the public origin in the deployment's Worker configuration.
+Without it, URLs use the request origin.

@@ -12,6 +12,8 @@ export type NativeEnvironment = {
   NATIVE_CF_ACCOUNT_ID?: string; NATIVE_CF_API_TOKEN?: string;
   NATIVE_CELLD_OPERATOR_URL?: string; NATIVE_CELLD_OPERATOR_TOKEN?: string; NATIVE_CELLD_TRUSTED_APPS?: string;
   NATIVE_CELLD_FLEET_OPERATOR_URL?: string; NATIVE_CELLD_FLEET_OPERATOR_TOKEN?: string;
+  /** Private node service on workerd. celld provides a separate binding for each app. */
+  ARTIFACTS_NATIVE_ROUTER?: Fetcher;
   [binding: `ARTIFACTS_APP_${string}`]: Fetcher | undefined;
 };
 type Selection = { owner: string; workspace: string; name: string };
@@ -220,7 +222,10 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
         const endpoint = this.operatorUrl(true);
         if (state.operatorOrigin !== endpoint.href) throw new Error("App fleet operator changed; restore its configured operator before reconciling");
         this.sql.exec("update native_apps set stage='fleet-publication' where id=?", id);
-        const response = await fetch(new URL("deploy", endpoint), { method: "POST", headers: { Authorization: `Bearer ${this.env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(deployment), signal: AbortSignal.timeout(120_000), redirect: "manual" });
+        const request = new Request(this.env.ARTIFACTS_NATIVE_ROUTER ? "http://native-router.invalid/deploy" : new URL("deploy", endpoint), { method: "POST", headers: { Authorization: `Bearer ${this.env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN}`, "Content-Type": "application/json" }, body: JSON.stringify(deployment), signal: AbortSignal.timeout(120_000), redirect: "manual" });
+        const response = this.env.ARTIFACTS_NATIVE_ROUTER
+          ? await this.env.ARTIFACTS_NATIVE_ROUTER.fetch(request)
+          : await fetch(request);
         if (!response.ok) throw new Error(`celld fleet publication failed (${response.status})`);
         result = await response.json() as ProviderResult;
         if (result.revision !== revision.id) throw new Error("celld fleet operator returned an invalid revision");
@@ -297,9 +302,15 @@ export class NativeApps extends DurableObject<NativeEnvironment> {
     endpoint.search = target.search;
     let response: Response;
     if (row.provider === "celld-fleet") {
-      const worker = this.env[fleetBinding(row.id)];
+      const router = this.env.ARTIFACTS_NATIVE_ROUTER;
+      const worker = router ?? this.env[fleetBinding(row.id)];
       if (!worker) return new Response("Fleet app deployment is not available on this node yet", { status: 503 });
-      response = await worker.fetch(new Request(request.url, { method: request.method, headers, body: request.body, redirect: "manual" }));
+      if (router) {
+        headers.set("authorization", `Bearer ${this.env.NATIVE_CELLD_FLEET_OPERATOR_TOKEN}`);
+        headers.set("x-artifacts-target-url", request.url);
+        headers.set("x-artifacts-fleet-revision", row.active!);
+      }
+      response = await worker.fetch(new Request(router ? `http://native-router.invalid/apps/${row.id}` : request.url, { method: request.method, headers, body: request.body, redirect: "manual" }));
     } else {
       headers.set("x-artifacts-target-url", request.url);
       if (row.provider === "cloudflare") headers.set("x-artifacts-gateway-token", (JSON.parse(row.provider_state) as CloudflareProviderState).gatewayToken);

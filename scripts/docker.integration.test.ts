@@ -14,13 +14,17 @@ async function docker(...args: string[]) {
   return stdout.trim();
 }
 
-(image ? test : test.skip)("container compiles apps and preserves backend data across recreation", async () => {
+(image ? test : test.skip)("container migrates a celld volume and preserves workerd writes across recreation", async () => {
   const name = `artifacts-test-${randomUUID()}`;
   const volume = `${name}-data`;
   let running = false;
-  async function start() {
+  async function start(legacy: boolean) {
+    const args = legacy
+      ? ["dev", "/app", "--host", "0.0.0.0", "--port", "4786", "--no-watch", "--logs"]
+      : [];
     await docker("run", "-d", "--name", name, "--stop-timeout", "60",
-      "-p", "127.0.0.1::4786", "-v", `${volume}:/app/.celld`, image!);
+      ...(legacy ? [] : ["--read-only", "--tmpfs", "/tmp"]),
+      "-p", "127.0.0.1::4786", "-v", `${volume}:/app/.celld`, image!, ...args);
     running = true;
     const address = await docker("port", name, "4786/tcp");
     const origin = `http://${address}`;
@@ -42,13 +46,18 @@ async function docker(...args: string[]) {
   }
   await docker("volume", "create", volume);
   try {
-    for (const restart of [false, true]) {
-      const origin = await start();
+    for (const phase of ["celld", "workerd", "restart"]) {
+      if (phase === "workerd") {
+        await docker("run", "--rm", "-v", `${volume}:/app/.celld`, image!, "migrate", "--state-dir", "/app/.celld");
+      }
+      const origin = await start(phase === "celld");
+      const processes = await docker("top", name, "-eo", "comm");
+      expect(processes).toMatch(phase === "celld" ? /\bcelld\b/ : /\bworkerd\b/);
       expect((await fetch(origin)).status).toBe(200);
       const client = new Client({ name: "docker-test", version: "1" });
       try {
         await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}/mcp`)));
-        if (!restart) {
+        if (phase === "celld") {
           const written = await client.callTool({ name: "artifact_write", arguments: {
             name: "persistent-counter",
             contents: 'import { H1 } from "sidequery/artifacts"; export default function App() { return <H1>Container app</H1>; }',
@@ -66,12 +75,12 @@ async function docker(...args: string[]) {
           expect((await fetch(`${origin}/gallery/preview?version=${version}`)).status).toBe(200);
         }
         const result = await client.callTool({ name: "artifact_request", arguments: {
-          name: "persistent-counter", request: { path: "/", method: restart ? "GET" : "POST", headers: [] },
+          name: "persistent-counter", request: { path: "/", method: phase === "restart" ? "GET" : "POST", headers: [] },
         } });
         expect(result.isError, JSON.stringify(result)).not.toBe(true);
         const response = (result.structuredContent as { response: { status: number; body: string } }).response;
         expect(response.status).toBe(200);
-        expect(JSON.parse(Buffer.from(response.body, "base64").toString())).toEqual({ count: 1 });
+        expect(JSON.parse(Buffer.from(response.body, "base64").toString())).toEqual({ count: phase === "celld" ? 1 : 2 });
       } finally { await client.close(); }
       await stop();
     }

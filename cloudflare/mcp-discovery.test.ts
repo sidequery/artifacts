@@ -8,14 +8,15 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { Miniflare, Response as RuntimeResponse } from "miniflare";
 import { chromium } from "playwright";
-import { CelldOperator } from "../scripts/native-worker/operator";
+import { LocalWorkerOperator } from "../scripts/native-worker/operator";
 import { ARTIFACTS_APP_URI } from "../src/mcp/app-contract";
 
 const integration = process.env.MCP_DISCOVERY_INTEGRATION === "1";
-const native = process.env.NATIVE_WORKER_CELLD === "1";
+const workerd = process.env.NATIVE_WORKER_WORKERD === "1";
+const native = workerd || process.env.NATIVE_WORKER_CELLD === "1";
 const integrationTest = test.skipIf(!integration);
 let runtime: Miniflare;
-let operator: CelldOperator;
+let operator: LocalWorkerOperator;
 let directory: string;
 let origin: string;
 let client: Client;
@@ -81,7 +82,7 @@ beforeAll(async () => {
   const variables: Record<string, string> = { AUTH_MODE: "access", ACCESS_TEAM_DOMAIN: "compact-fixture.cloudflareaccess.com", ACCESS_AUD: "compact-mcp" };
   if (native) {
     const token = "compact-operator-fixture-token-32-characters";
-    operator = new CelldOperator({ root: join(directory, "operator"), token, binary: process.env.CELLD_BIN });
+    operator = new LocalWorkerOperator({ root: join(directory, "operator"), token, runtime: workerd ? "workerd" : "celld", binary: workerd ? process.env.WORKERD_BIN : process.env.CELLD_BIN });
     await operator.start();
     variables.NATIVE_CELLD_OPERATOR_URL = operator.serve({ port: 0 }).url.origin + "/";
     variables.NATIVE_CELLD_OPERATOR_TOKEN = token;

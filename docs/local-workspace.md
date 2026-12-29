@@ -271,7 +271,7 @@ pane closes.
 
 GitHub Actions runs the typecheck and unit/service suite with Bun 1.4.0.
 `e2e/Dockerfile` is the Herdr integration-test environment. The root Dockerfile
-builds the standalone celld image.
+builds the self-hosted [Artifacts image](docker.md).
 `bun run test:mcp-ui` exercises the real artifact in Chromium with an MCP Apps host.
 Install its browser first with `bun x playwright install chromium`. CI runs this
 browser suite, the unit/service suite, and a clean tarball install that exercises

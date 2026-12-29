@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 
 test.skipIf(!process.env.FLEET_OPERATOR_DOCKER_IMAGE)(
-  "fleet publisher image runs pinned celld and sends host releases through the authenticated singleton",
+  "fleet publisher image runs both pinned runtimes and sends host releases through the authenticated singleton",
   async () => {
     const image = process.env.FLEET_OPERATOR_DOCKER_IMAGE!;
     const token = "fleet-image-fixture-token-with-32-characters";
@@ -18,24 +18,26 @@ test.skipIf(!process.env.FLEET_OPERATOR_DOCKER_IMAGE)(
       },
     });
     try {
-      const version = Bun.spawn(
-        [
-          "docker",
-          "run",
-          "--rm",
-          "--entrypoint",
-          "/usr/local/bin/celld",
-          image,
-          "--version",
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const [output] = await Promise.all([
-        new Response(version.stdout).text(),
-        new Response(version.stderr).text(),
-      ]);
-      expect(await version.exited).toBe(0);
-      expect(output.trim()).toBe("celld 0.6.1");
+      for (const [binary, expected] of [["celld", "celld 0.6.1"], ["workerd", "workerd 2026-12-25"]] as const) {
+        const version = Bun.spawn(
+          [
+            "docker",
+            "run",
+            "--rm",
+            "--entrypoint",
+            `/usr/local/bin/${binary}`,
+            image,
+            "--version",
+          ],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        const [output] = await Promise.all([
+          new Response(version.stdout).text(),
+          new Response(version.stderr).text(),
+        ]);
+        expect(await version.exited).toBe(0);
+        expect(output.trim().split(/\r?\n/)).toContain(expected);
+      }
       const job = Bun.spawn(
         [
           "docker",

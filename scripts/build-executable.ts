@@ -4,10 +4,12 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { artifactDataRoot, celldArtifact, ensureCelldRuntime } from "../src/local/celld-runtime";
+import { ensureWorkerdRuntime, workerdArtifact } from "../src/local/workerd-runtime";
 
 const root = resolve(import.meta.dir, "..");
 const platform = `${process.platform}-${process.arch}`;
-celldArtifact(); // Never produce a binary with an unsupported native runtime.
+workerdArtifact();
+celldArtifact(); // Offline migration and rollback also require the legacy runtime.
 const output = join(root, "dist/binaries", `artifacts-${platform}`);
 const temporary = await mkdtemp(join(tmpdir(), "canvas-executable-build-"));
 async function run(command: string[], cwd = root) {
@@ -37,7 +39,9 @@ try {
   await run([process.execPath,"install","--production","--frozen-lockfile","--ignore-scripts","--linker","hoisted"],packaged);
   const native = join(packaged,"native");
   await mkdir(native);
-  await cp(await ensureCelldRuntime({dataRoot:artifactDataRoot()}),join(native,"celld"));
+  const dataRoot = artifactDataRoot();
+  await cp(await ensureWorkerdRuntime({ dataRoot }), join(native, "workerd"));
+  await cp(await ensureCelldRuntime({ dataRoot }), join(native, "celld"));
   const require = createRequire(join(root,"package.json"));
   const fromEsbuild = createRequire(require.resolve("esbuild/package.json"));
   await cp(fromEsbuild.resolve(`@esbuild/${platform}/bin/esbuild`),join(native,"esbuild"));

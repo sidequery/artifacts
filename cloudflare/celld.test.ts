@@ -7,12 +7,12 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { chromium, type Browser } from "playwright";
 import { prepareCelldConfig } from "../scripts/prepare-celld";
+import { nativeRuntime, reservePort, startNativeRuntime, type RunningNative } from "../e2e/native-runtime";
 import { openGallerySubscription } from "../src/test/gallery-subscription";
 
 const root = resolve(import.meta.dir, "..");
-const enabled = process.env.CELLD_INTEGRATION === "1";
-const celldTest = enabled ? test : test.skip;
-const binary = process.env.CELLD_BIN ?? Bun.which("celld");
+const enabled = nativeRuntime === "workerd" || process.env.CELLD_INTEGRATION === "1";
+const nativeTest = enabled ? test : test.skip;
 const esbuild = process.env.CELLD_ESBUILD ?? resolve(root, "node_modules/.bin/esbuild");
 const clientSource = await Bun.file(resolve(root, "examples/counter.artifact.tsx")).text();
 const serverV1 = `
@@ -35,72 +35,20 @@ const serverV2 = serverV1.replace("code: 1", "code: 2");
 let project = "";
 let port = 0;
 let baseUrl = "";
-let processHandle: ReturnType<typeof Bun.spawn> | undefined;
-let processLogs = "";
+let host: RunningNative | undefined;
 let browser: Browser | undefined;
 
-function reservePort() {
-  const listener = Bun.listen({ hostname: "127.0.0.1", port: 0, socket: { data() {} } });
-  const selected = listener.port;
-  listener.stop(true);
-  return selected;
-}
-
-async function capture(stream: ReadableStream<Uint8Array> | number | undefined) {
-  if (!(stream instanceof ReadableStream)) return;
-  const reader = stream.pipeThrough(new TextDecoderStream()).getReader();
-  while (true) {
-    const result = await reader.read();
-    if (result.done) return;
-    processLogs += result.value;
-  }
-}
-
-async function startCelld(compiler = esbuild) {
-  if (!binary) throw new Error("celld was not found; install celld or set CELLD_BIN to its executable");
-  processLogs = "";
-  processHandle = Bun.spawn({
-    cmd: [binary, "dev", project, "--host", "127.0.0.1", "--port", String(port), "--no-watch"],
-    cwd: project,
-    env: { ...process.env, CELLD_ESBUILD: compiler },
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  void capture(processHandle.stdout);
-  void capture(processHandle.stderr);
-  const child = processHandle;
-  const deadline = Date.now() + 45_000;
-  while (Date.now() < deadline) {
-    if (await Promise.race([child.exited.then(() => true), Bun.sleep(100).then(() => false)])) {
-      throw new Error(`celld exited before readiness:\n${processLogs}`);
-    }
-    try {
-      const response = await fetch(`${baseUrl}/health`);
-      if (response.ok) return;
-    } catch {}
-  }
-  throw new Error(`celld did not become ready:\n${processLogs}`);
-}
-
-async function stopCelld() {
-  const child = processHandle;
-  processHandle = undefined;
-  if (!child || child.exitCode !== null) return;
-  child.kill("SIGINT");
-  const stopped = await Promise.race([child.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
-  if (!stopped) {
-    child.kill("SIGKILL");
-    await child.exited;
-  }
+async function startHost(compiler?: string) {
+  host = await startNativeRuntime({ project, port, esbuild: compiler });
 }
 
 async function withClient<T>(run: (client: Client) => Promise<T>) {
-  const client = new Client({ name: "artifact-celld-test", version: "1" });
+  const client = new Client({ name: `artifact-${nativeRuntime}-test`, version: "1" });
   try {
     await client.connect(new StreamableHTTPClientTransport(new URL(`${baseUrl}/mcp`)));
     return await run(client);
   } catch (error) {
-    throw new Error(`${String(error)}\n${processLogs}`);
+    throw new Error(`${String(error)}\n${host?.logs()}`);
   } finally {
     await client.close();
   }
@@ -124,26 +72,25 @@ async function request(client: Client, method: string) {
 
 beforeAll(async () => {
   if (!enabled) return;
-  if (!binary) throw new Error("celld was not found; install celld or set CELLD_BIN to its executable");
   if (!existsSync(esbuild)) throw new Error(`esbuild was not found at ${esbuild}; run bun install or set CELLD_ESBUILD`);
   if (!existsSync(resolve(root, "dist/worker-app/worker.js"))) throw new Error("missing dist/worker-app/worker.js; run bun run build:cloudflare");
-  project = await mkdtemp(join(tmpdir(), "artifact-celld-test-"));
+  project = await mkdtemp(join(tmpdir(), "artifact-native-test-"));
   await cp(resolve(root, "dist/worker-app"), join(project, "dist/worker-app"), { recursive: true });
   await cp(resolve(root, "dist/cloudflare/assets"), join(project, "dist/cloudflare/assets"), { recursive: true });
   await prepareCelldConfig(resolve(root, "wrangler.jsonc"), join(project, "wrangler.jsonc"));
   port = reservePort();
   baseUrl = `http://127.0.0.1:${port}`;
-  await startCelld();
+  await startHost();
 }, 120_000);
 
 afterAll(async () => {
   if (!enabled) return;
   await browser?.close();
-  await stopCelld();
+  await host?.stop();
   if (project) await rm(project, { recursive: true, force: true });
 });
 
-celldTest("gallery subscriptions deliver MCP writes on celld and reconnect after restart", async () => {
+nativeTest(`gallery subscriptions deliver MCP writes on ${nativeRuntime} and reconnect after restart`, async () => {
   const subscription = await openGallerySubscription(`${baseUrl}/api/gallery/subscribe`);
   const other = await openGallerySubscription(`${baseUrl}/api/gallery/subscribe?workspace=other`);
   const writeScript = () => withClient(async client => {
@@ -155,8 +102,8 @@ celldTest("gallery subscriptions deliver MCP writes on celld and reconnect after
     expect(await subscription.changes()).toContain("changed");
     expect(await other.changes()).toEqual([]);
   } finally { subscription.close(); other.close(); }
-  await stopCelld();
-  await startCelld();
+  await host?.stop();
+  await startHost();
   const reconnected = await openGallerySubscription(`${baseUrl}/api/gallery/subscribe`);
   try {
     expect(await (await fetch(`${baseUrl}/api/gallery`)).text()).toContain("live-gallery");
@@ -165,7 +112,7 @@ celldTest("gallery subscriptions deliver MCP writes on celld and reconnect after
   } finally { reconnected.close(); }
 }, 120_000);
 
-celldTest("gallery HTTP events deliver changes on celld without a public WebSocket upgrade", async () => {
+nativeTest(`gallery HTTP events deliver changes on ${nativeRuntime} without a public WebSocket upgrade`, async () => {
   const abort = new AbortController();
   const response = await fetch(`${baseUrl}/api/gallery/events`, { signal: abort.signal });
   expect(response.status).toBe(200);
@@ -192,7 +139,7 @@ celldTest("gallery HTTP events deliver changes on celld without a public WebSock
   } finally { abort.abort(); await reader.cancel().catch(() => {}); }
 }, 30_000);
 
-celldTest("runs native artifact SQLite and KV across code update and celld restart", async () => {
+nativeTest(`runs native artifact SQLite and KV across code update and ${nativeRuntime} restart`, async () => {
   await withClient(async client => {
     await write(client, serverV1);
     expect(await request(client, "POST")).toEqual({ code: 1, value: 1, kv: 1 });
@@ -222,14 +169,14 @@ celldTest("runs native artifact SQLite and KV across code update and celld resta
   await browser.close();
   browser = undefined;
 
-  await stopCelld();
-  await startCelld();
+  await host?.stop();
+  await startHost();
   await withClient(async client => {
     expect(await request(client, "GET")).toEqual({ code: 2, value: 3, kv: 3 });
   });
 });
 
-celldTest("aborted archived previews do not block reads or subsequent edits", async () => {
+nativeTest(`aborted archived previews do not block reads or subsequent edits`, async () => {
   const version = await withClient(client => write(client, serverV1));
   await withClient(client => write(client, serverV2));
   const url = `${baseUrl}/gallery/preview?version=${version}`;
@@ -247,7 +194,7 @@ celldTest("aborted archived previews do not block reads or subsequent edits", as
     controller.abort();
     await interrupted;
     const response = await fetch(url, { signal: AbortSignal.timeout(10_000) }).catch(error => {
-      throw new Error(`Preview after ${delay}ms disconnect: ${String(error)}\n${processLogs}`);
+      throw new Error(`Preview after ${delay}ms disconnect: ${String(error)}\n${host?.logs()}`);
     });
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("serverVersionId");
@@ -258,14 +205,14 @@ celldTest("aborted archived previews do not block reads or subsequent edits", as
   });
 }, 45_000);
 
-celldTest("saved artifact bundles serve after restart with native compilation disabled", async () => {
+nativeTest(`saved artifact bundles serve after restart with native compilation disabled`, async () => {
   const marker = join(project, "compiler-disabled");
-  const wrapper = join(project, "guarded-esbuild");
+  const wrapper = join(project, "esbuild");
   const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
   await writeFile(wrapper, `#!/bin/sh\nif [ -e ${quote(marker)} ]; then\n  echo 'Unexpected compilation during artifacts read' >&2\n  exit 1\nfi\nexec ${quote(esbuild)} "$@"\n`);
   await chmod(wrapper, 0o700);
-  await stopCelld();
-  await startCelld(wrapper);
+  await host?.stop();
+  await startHost(wrapper);
   try {
     const version = await withClient(async client => {
       const version = await write(client, serverV1);
@@ -275,11 +222,11 @@ celldTest("saved artifact bundles serve after restart with native compilation di
     });
     for (const restart of [false, true]) {
       if (restart) {
-        await stopCelld();
+        await host?.stop();
         await rm(marker, { force: true });
         // Startup packages the application once. Subsequent artifact reads
         // must not invoke esbuild, even in the new process's first request.
-        await startCelld(wrapper);
+        await startHost(wrapper);
       }
       await writeFile(marker, "disabled");
       for (const path of [`/gallery/preview?version=${version}`, "/compiled-counter", "/compiled-counter/details"]) {
@@ -296,7 +243,7 @@ celldTest("saved artifact bundles serve after restart with native compilation di
   } finally { await rm(marker, { force: true }); }
 }, 180_000);
 
-celldTest("per-artifact R2 files persist across celld restart and use native binary transfers", async () => {
+nativeTest(`per-artifact R2 files persist across ${nativeRuntime} restart and use native binary transfers`, async () => {
   let fileId = "";
   const bytes = Buffer.alloc(2 * 1024 * 1024, 239);
   const files = async (client: Client, name: string, request: Record<string, unknown>) => {
@@ -316,8 +263,8 @@ celldTest("per-artifact R2 files persist across celld restart and use native bin
     expect((await files(client, "separate-files", { operation: "list" })).files).toEqual([]);
     expect((await files(client, "stored-files", { operation: "list" })).files[0]).toMatchObject({ id: fileId, size: bytes.length, name: "persistent.bin" });
   });
-  await stopCelld();
-  await startCelld();
+  await host?.stop();
+  await startHost();
   await withClient(async client => {
     const grant = await files(client, "stored-files", { operation: "download", id: fileId });
     const response = await fetch(grant.url);

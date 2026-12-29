@@ -22,6 +22,10 @@ node_modules/
 .dev.vars
 .dev.vars.*
 .celld/
+.workerd
+.workerd.retained-*
+.artifacts-import-*
+workerd.capnp
 /wrangler.celld.jsonc
 *.tgz
 
